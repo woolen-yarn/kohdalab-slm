@@ -1,26 +1,26 @@
 //! Left rail device UI: the Config card, the SLM device card and the device
-//! settings window with its wavelength rows.
+//! settings window with its model, wavelength, EXULUS USB and Custom SLM rows.
 
-use super::{GREEN, H, ROW, expand_home};
-use crate::app::{App, Level};
-use crate::layout::{Form, Tone, rect};
-use crate::theme::{AMBER, ERROR, MUTED, TEAL, TEXT};
-use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
-use slm_device::backend::BackendKind;
-use slm_device::demo::demo_displays;
-use slm_device::worker::DeviceState;
-use slm_device::{AppConfig, InputMode, ModeConfirmation};
+use super::*;
 
 impl App {
-    pub(super) fn config_card(&mut self, ui: &mut egui::Ui, origin: Pos2, w: f32) -> f32 {
+    pub(in crate::app) fn config_card(&mut self, ui: &mut egui::Ui, origin: Pos2, w: f32) -> f32 {
         let inner = w - 22.;
         let half = ((inner - 8.) / 2.).round();
         let busy = self.device_busy();
+        // A native file dialog blocks this thread (and API answers) while open.
         let can_open_file_dialog = !self.demo && self.lease_block().is_none();
         let (browse, load, save);
         {
             let mut f = Form::new(ui, origin);
-            f.group(rect(0., 0., w, 96.), "Config");
+            f.group(
+                rect(0., 0., w, 96.),
+                if self.config_dirty {
+                    "Config · unsaved"
+                } else {
+                    "Config"
+                },
+            );
             f.path(
                 "config-path",
                 rect(11., 27., inner - 78., H),
@@ -41,10 +41,12 @@ impl App {
             save = f.button_with(
                 rect(19. + half, 59., inner - 8. - half, H),
                 "Save",
-                can_open_file_dialog,
+                can_open_file_dialog && !self.usb_busy(),
                 Tone::Neutral,
                 Some(if self.demo {
                     "Demo config is temporary"
+                } else if self.usb_busy() {
+                    "Wait for the USB operation to finish"
                 } else {
                     "Save profile and output settings"
                 }),
@@ -59,32 +61,20 @@ impl App {
         }
         if load {
             let path = expand_home(self.config_path_text.trim());
-            match AppConfig::load(&path) {
-                Ok((config, note)) => {
-                    if let Some(note) = note {
-                        self.push_log(Level::Warn, note);
-                    }
-                    self.config = config;
-                    self.config_path = path;
-                    self.config_dirty = false;
-                    self.displays.clear();
-                    self.refresh_displays();
-                    self.push_log(
-                        Level::Info,
-                        format!("Config loaded: {}", self.config_path.display()),
-                    );
-                }
-                Err(e) => self.push_log(Level::Error, format!("Config not loaded: {e}")),
+            if self.config_dirty {
+                self.pending_config_load = Some(path);
+            } else {
+                self.load_config(&path);
             }
         }
         if save {
-            self.config_path = expand_home(self.config_path_text.trim());
-            self.save_config();
+            let path = expand_home(self.config_path_text.trim());
+            self.save_config_to(&path);
         }
         96.
     }
 
-    pub(super) fn state_caption(&self) -> (String, Color32) {
+    pub(in crate::app) fn state_caption(&self) -> (String, Color32) {
         let simulated = self.config.output.backend == BackendKind::Demo;
         match &self.device_state {
             DeviceState::Disconnected => ("----".into(), MUTED),
@@ -104,7 +94,7 @@ impl App {
 
     /// SLM device card on TRKR's device-card grid: Device disclosure with
     /// status, a three-column grid, and a separate settings window.
-    pub(super) fn slm_card(&mut self, ui: &mut egui::Ui, origin: Pos2, w: f32) -> f32 {
+    pub(in crate::app) fn slm_card(&mut self, ui: &mut egui::Ui, origin: Pos2, w: f32) -> f32 {
         let busy = self.device_busy();
         let connected = self.connected();
         let (caption, caption_color) = self.state_caption();
@@ -122,7 +112,7 @@ impl App {
         let mut f = Form::new(ui, origin);
         f.group(
             rect(0., 0., w, height),
-            &format!("SLM · {}", self.config.profile.model.label()),
+            &format!("SLM · {}", self.config.profile.display_label()),
         );
         f.toggle(
             rect(11., 27., 71., 24.),
@@ -159,14 +149,20 @@ impl App {
                 .collect();
             if f.combo("backend", rect(fx, y, field_w, H), &mut backend, &options) {
                 self.config.output.backend = backend;
+                self.wavelength_nm =
+                    Self::initial_wavelength_nm(self.config.profile.device_wavelength_nm);
+                self.wavelength_status = None;
+                self.exulus = super::ExulusPanel::from_profile(&self.config.profile);
                 self.config.output.display = None;
+                self.config.output.confirmed_mode = None;
+                self.mode_ack = false;
                 self.displays.clear();
                 self.refresh_displays();
                 self.save_config();
             }
             y += ROW;
             f.label(rect(lx, y, col_width, H), "Mode");
-            match self.config.output.confirmed_mode.clone() {
+            match self.config.input_mode_confirmation().cloned() {
                 Some(c) => {
                     f.value(
                         rect(fx, y, col_width, H),
@@ -190,9 +186,26 @@ impl App {
                     y += ROW;
                 }
                 None => {
-                    let options: Vec<(InputMode, String, bool)> = InputMode::ALL
+                    let model = self.config.profile.model;
+                    let profile = self.config.profile.clone();
+                    if profile.video_mode(self.mode_choice).is_none() {
+                        self.mode_choice = profile.default_video_mode().mode;
+                    }
+                    let options: Vec<(InputMode, String, bool)> = profile
+                        .video_modes()
                         .iter()
-                        .map(|m| (*m, m.label().to_string(), m.supported()))
+                        .map(|v| {
+                            let label = if v.mode == InputMode::Custom {
+                                format!(
+                                    "Custom ({} Hz · {})",
+                                    format_display(v.refresh_hz),
+                                    v.encoding.label()
+                                )
+                            } else {
+                                v.label.to_string()
+                            };
+                            (v.mode, label, v.supported())
+                        })
                         .collect();
                     f.combo(
                         "mode-choice",
@@ -203,30 +216,49 @@ impl App {
                     y += ROW;
                     f.label(rect(lx, y, col_width, H), "Note");
                     f.text("mode-note", rect(fx, y, field_w, H), &mut self.mode_note)
-                        .on_hover_text("What was checked on the SLM (menu, test codes)");
+                        .on_hover_text(format!(
+                            "What was checked on the SLM. {}",
+                            model.spec().confirm_hint
+                        ));
                     y += ROW;
                     f.check(
                         rect(lx, y, action_x - lx - 6., H),
                         &mut self.mode_ack,
                         "Checked on SLM",
                     );
+                    let target = self
+                        .config
+                        .output
+                        .display
+                        .as_ref()
+                        .filter(|d| !d.monitor_device_path.is_empty());
                     let ok = self.mode_ack
-                        && self.mode_choice.supported()
-                        && !self.mode_note.trim().is_empty();
+                        && profile
+                            .video_mode(self.mode_choice)
+                            .is_some_and(|v| v.supported())
+                        && !self.mode_note.trim().is_empty()
+                        && target.is_some();
                     if f.button_with(
                         rect(action_x, y, col_width, H),
                         "Confirm",
                         ok,
                         Tone::Neutral,
-                        Some("Record the verified input mode (60 Hz, Table 6)"),
-                    ) {
-                        self.config.output.confirmed_mode = Some(ModeConfirmation {
-                            mode: self.mode_choice,
-                            confirmed_unix_s: std::time::SystemTime::now()
+                        Some(if target.is_some() {
+                            model.spec().confirm_hint
+                        } else {
+                            "Select the SLM display first"
+                        }),
+                    ) && let Some(target) = target
+                    {
+                        self.config.output.confirmed_mode = Some(ModeConfirmation::for_profile(
+                            &profile,
+                            self.mode_choice,
+                            target.monitor_device_path.clone(),
+                            self.mode_note.trim().to_string(),
+                            std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map_or(0, |d| d.as_secs()),
-                            note: self.mode_note.trim().to_string(),
-                        });
+                        ));
                         self.mode_ack = false;
                         self.push_log(
                             Level::Info,
@@ -245,9 +277,16 @@ impl App {
                 y += 22.;
                 let bw = ((w - 34.) / 3.).floor();
                 let mut action = None;
-                for (i, name) in ["Renumber", "Unplug", "Duplicate", "Fail Draw", "Restore"]
-                    .iter()
-                    .enumerate()
+                for (i, name) in [
+                    "Renumber",
+                    "Unplug",
+                    "Duplicate",
+                    "Fail Draw",
+                    "Cover",
+                    "Restore",
+                ]
+                .iter()
+                .enumerate()
                 {
                     let (col, row) = (i % 3, i / 3);
                     let r = rect(11. + col as f32 * (bw + 6.), y + row as f32 * ROW, bw, H);
@@ -315,6 +354,10 @@ impl App {
                 format!("Output display: {} (nothing sent).", selection.label()),
             );
             self.config.output.display = Some(selection);
+            if self.config.input_mode_confirmation().is_none() {
+                self.config.output.confirmed_mode = None;
+                self.mode_ack = false;
+            }
             self.save_config();
         }
         if f.button_with(
@@ -365,17 +408,19 @@ impl App {
             format!("code {}", self.config.profile.reset_code),
             TEXT,
         );
+        let reset_block = self.apply_block();
+        let reset_hint = reset_block.map(str::to_owned).unwrap_or_else(|| {
+            format!(
+                "Show uniform raw code {} now (not verified dark)",
+                self.config.profile.reset_code
+            )
+        });
         let reset = f.button_with(
             rect(action_x, y, col_width, H),
             "Reset Pattern",
-            connected && self.pending.is_none() && leased.is_none(),
+            reset_block.is_none(),
             Tone::Neutral,
-            Some(&leased.map(String::from).unwrap_or_else(|| {
-                format!(
-                    "Show uniform raw code {} now (not verified dark)",
-                    self.config.profile.reset_code
-                )
-            })),
+            Some(&reset_hint),
         );
         y += ROW;
 
@@ -402,6 +447,9 @@ impl App {
         }
         if settings {
             self.settings_open = !self.settings_open;
+            if !self.settings_open {
+                self.settings_draft = None;
+            }
         }
         if reset {
             self.reset_pattern();
@@ -409,54 +457,142 @@ impl App {
         height
     }
 
-    fn demo_action(&mut self, name: &str) {
+    pub(in crate::app) fn demo_action(&mut self, name: &str) {
         let mut displays = demo_displays();
+        // Act on the selected demo SLM (SLM-200 or EXULUS-SE1).
+        let slm = self
+            .config
+            .output
+            .display
+            .as_ref()
+            .and_then(|d| {
+                displays
+                    .iter()
+                    .position(|i| i.monitor_device_path == d.monitor_device_path)
+            })
+            .filter(|&i| i > 0)
+            .unwrap_or(1);
         match name {
             "Renumber" => {
-                displays[1].gdi_name = r"\\.\DISPLAY3".into();
+                displays[slm].gdi_name = r"\\.\DISPLAY9".into();
                 self.demo_control
                     .simulate_display_change(displays, "Windows renumbered the displays.");
             }
             "Unplug" => {
-                self.demo_control.simulate_display_change(
-                    vec![displays[0].clone()],
-                    "The SLM display disappeared.",
-                );
+                displays.remove(slm);
+                self.demo_control
+                    .simulate_display_change(displays, "The SLM display disappeared.");
             }
             "Duplicate" => {
-                displays[1].clone_count = 2;
+                displays[slm].clone_count = 2;
                 self.demo_control
                     .simulate_display_change(displays, "Windows switched to duplicate mode.");
             }
             "Fail Draw" => {
                 self.demo_control.lock().fail_next_show = Some("Simulated draw failure".into())
             }
-            _ => self.demo_control.lock().displays = displays,
+            "Cover" => {
+                self.demo_control.lock().fail_next_check = Some(
+                    "Desktop readback differs (simulated: another window covers the SLM display)"
+                        .into(),
+                )
+            }
+            _ => {
+                let mut demo = self.demo_control.lock();
+                demo.displays = displays;
+                demo.fail_next_check = None;
+            }
         }
         self.refresh_displays();
     }
 
-    pub(super) fn device_settings_window(&mut self, ctx: &egui::Context, origin: Pos2) {
+    pub(in crate::app) fn device_settings_window(&mut self, ctx: &egui::Context, origin: Pos2) {
         let mut open = true;
-        let width = 352.;
+        let mut accept = false;
+        let mut cancel = false;
+        let width = 380.;
+        let actual = self.config.profile.clone();
+        let dirty = self.config_dirty;
+        let mut draft = self.settings_draft.take().unwrap_or_else(|| actual.clone());
+        // USB readbacks belong to the confirmed model's hardware; a draft of a
+        // model with another USB control carries none.
+        let same_control =
+            |p: &slm_device::DeviceProfile| p.model.spec().control == actual.model.spec().control;
+        if same_control(&draft) {
+            draft.device_wavelength_nm = actual.device_wavelength_nm;
+            draft.device_phase_raw = actual.device_phase_raw;
+            draft.exulus_usb = actual.exulus_usb.clone();
+        } else {
+            draft.device_wavelength_nm = None;
+            draft.device_phase_raw = None;
+            draft.exulus_usb = None;
+        }
+        // USB results are applied to the confirmed profile, so USB control
+        // waits until a model change is confirmed.
+        self.usb_model_pending = draft.model != actual.model;
+        self.config.profile = draft;
         egui::Window::new("Device Settings")
             .id(egui::Id::new("device-settings-window"))
-            .default_pos(origin)
+            .default_pos(Pos2::new(origin.x, 60.))
             .default_width(width)
             .resizable(false)
             .collapsible(false)
-            .vscroll(true)
             .open(&mut open)
             .show(ctx, |ui| {
-                let start = ui.available_rect_before_wrap().min;
-                let mut form = Form::new(ui, start);
-                let used = self.settings_rows(&mut form, width, 4.);
-                ui.set_min_size(Vec2::new(width, used));
+                egui::ScrollArea::vertical()
+                    .max_height((ctx.content_rect().height() - 220.).max(150.))
+                    .show(ui, |ui| {
+                        let start = ui.available_rect_before_wrap().min;
+                        let mut form = Form::new(ui, start);
+                        let used = self.settings_rows(&mut form, width, 4.);
+                        ui.set_min_size(Vec2::new(width, used));
+                    });
+                ui.label("USB Read/Write and Copy center act immediately.");
+                ui.horizontal(|ui| {
+                    accept = ui
+                        .add_enabled(
+                            !self.device_busy() && self.config.profile.validate().is_ok(),
+                            egui::Button::new("Use Settings"),
+                        )
+                        .clicked();
+                    cancel = ui.button("Cancel Settings").clicked();
+                });
             });
-        self.settings_open = open;
+        let draft = self.config.profile.clone();
+        self.usb_model_pending = false;
+        let write_back = same_control(&draft);
+        let hardware_changed = write_back
+            && (actual.device_wavelength_nm != draft.device_wavelength_nm
+                || actual.device_phase_raw != draft.device_phase_raw
+                || actual.exulus_usb != draft.exulus_usb);
+        self.config.profile = actual;
+        if write_back {
+            self.config.profile.device_wavelength_nm = draft.device_wavelength_nm;
+            self.config.profile.device_phase_raw = draft.device_phase_raw;
+            self.config.profile.exulus_usb = draft.exulus_usb.clone();
+        }
+        self.config_dirty = dirty || hardware_changed;
+        if accept {
+            self.config_dirty |= self.config.profile != draft;
+            let model_changed = draft.model != self.config.profile.model;
+            let custom_changed = !model_changed
+                && draft.custom_fingerprint() != self.config.profile.custom_fingerprint();
+            self.config.profile = draft;
+            if model_changed {
+                self.model_changed();
+            } else if custom_changed {
+                self.custom_slm_changed();
+            }
+            self.sync_drafts_to_profile(model_changed);
+            self.settings_open = false;
+        } else if !open || cancel {
+            self.settings_open = false;
+        } else {
+            self.settings_draft = Some(draft);
+        }
     }
 
-    fn settings_rows(&mut self, f: &mut Form, w: f32, mut y: f32) -> f32 {
+    pub(in crate::app) fn settings_rows(&mut self, f: &mut Form, w: f32, mut y: f32) -> f32 {
         let locked = self.device_busy();
         let before = self.config.clone();
         f.note(
@@ -464,13 +600,66 @@ impl App {
             if locked {
                 "Disconnect to edit · saved by Config Save"
             } else {
-                "Saved by Config Save"
+                "Use Settings, then Config Save to persist"
             },
             MUTED,
         );
         y += ROW;
-        y = self.wavelength_rows(f, w, y, locked);
         f.enabled = !locked;
+        f.label(rect(20., y, 89., H), "Model");
+        let mut model = self.config.profile.model;
+        let models: Vec<(SlmModel, String, bool)> = SlmModel::ALL
+            .iter()
+            .map(|m| (*m, m.label().to_string(), true))
+            .collect();
+        if f.combo("slm-model", rect(114., y, w - 125., H), &mut model, &models)
+            && model != self.config.profile.model
+        {
+            self.config.profile = self.config.profile.switched_to(model);
+            self.wavelength_status = None;
+            self.exulus = super::ExulusPanel::from_profile(&self.config.profile);
+        }
+        y += ROW;
+        let raster = self.config.profile.generation.raster;
+        f.note(
+            rect(20., y, w - 31., H),
+            &format!(
+                "{}×{} px · codes 0–{} · {}",
+                raster.width,
+                raster.height,
+                self.config.profile.generation.max_code,
+                self.config.profile.effective_encoding().label()
+            ),
+            MUTED,
+        );
+        y += ROW;
+        let usb_model = self.config.profile.model.usb_wavelength()
+            || self.config.profile.model.usb_exulus_kind().is_some();
+        if usb_model && self.usb_model_pending {
+            f.note(
+                rect(20., y, w - 31., H),
+                "Click Use Settings before using USB control for the new model.",
+                AMBER,
+            );
+            y += ROW;
+        }
+        let usb_locked = locked || self.usb_model_pending;
+        if self.config.profile.model.usb_wavelength() {
+            y = self.wavelength_rows(f, w, y, usb_locked);
+        } else if let Some(kind) = self.config.profile.model.usb_exulus_kind() {
+            y = self.exulus_rows(f, w, y, usb_locked, kind);
+        } else if self.config.profile.model == SlmModel::Custom {
+            y = self.custom_rows(f, w, y, locked);
+        } else {
+            f.note(
+                rect(20., y, w - 31., H),
+                "No USB control on this model; check its settings in the vendor software.",
+                MUTED,
+            );
+            y += ROW;
+        }
+        f.enabled = !locked;
+        let model = self.config.profile.model;
         let p = &mut self.config.profile;
         let (lx, fx, fw, ux) = (20., 114., 96., 216.);
         let row = |f: &mut Form,
@@ -492,18 +681,48 @@ impl App {
                 p.generation.optics.magnification = 1. / demag;
             }
         });
-        row(f, "phase0", "code", &mut y, &mut |f, r| {
-            f.number("phase0", r, &mut p.generation.calibration.phase0, true);
-        });
-        row(f, "Code period", "codes / 2π", &mut y, &mut |f, r| {
-            f.integer(
-                "code-period",
-                r,
-                &mut p.generation.calibration.code_period,
-                1.,
-                1024.,
-            );
-        });
+        use slm_core::PhaseMapping;
+        let code_count = f64::from(p.generation.max_code) + 1.;
+        let calibration = &mut p.generation.calibration;
+        f.label(rect(lx, y, fx - lx - 6., H), "Phase mapping");
+        f.combo(
+            "phase-mapping",
+            rect(fx, y, w - fx - 11., H),
+            &mut calibration.mapping,
+            &[
+                (
+                    PhaseMapping::FullScale2Pi,
+                    format!("Full scale 0–{} = 2π", p.generation.max_code),
+                    true,
+                ),
+                (PhaseMapping::Notebook, "Notebook calibration".into(), true),
+            ],
+        );
+        y += ROW;
+        match calibration.mapping {
+            PhaseMapping::Notebook => {
+                row(f, "phase0", "code", &mut y, &mut |f, r| {
+                    f.number("phase0", r, &mut calibration.phase0, true);
+                });
+                row(f, "Code period", "codes / 2π", &mut y, &mut |f, r| {
+                    f.integer(
+                        "code-period",
+                        r,
+                        &mut calibration.code_period,
+                        1.,
+                        code_count,
+                    );
+                });
+            }
+            PhaseMapping::FullScale2Pi => {
+                f.note(
+                    rect(lx, y, w - lx - 11., H),
+                    model.spec().full_scale_note,
+                    MUTED,
+                );
+                y += ROW;
+            }
+        }
         row(f, "Mount angle", "°", &mut y, &mut |f, r| {
             f.number("mount", r, &mut p.generation.mount_angle_deg, true);
         });
@@ -520,7 +739,7 @@ impl App {
                 10_000.,
             );
         });
-        row(f, "Center X / Y", "px", &mut y, &mut |f, r| {
+        row(f, "Default center", "px", &mut y, &mut |f, r| {
             let half = (r.width() - 4.) / 2.;
             let mut cx = p.default_center_offset_px[0];
             let mut cy = p.default_center_offset_px[1];
@@ -540,6 +759,15 @@ impl App {
             );
             p.default_center_offset_px = [cx, cy];
         });
+        if f.button(
+            rect(lx, y, w - lx - 11., H),
+            "Copy default center to forms",
+            !locked,
+        ) {
+            self.single.geometry.center_offset_px = p.default_center_offset_px;
+            self.multi.geometry.center_offset_px = p.default_center_offset_px;
+        }
+        y += ROW;
         f.label(rect(lx, y, fx - lx - 6., H), "Note");
         f.text(
             "calibration-note",
@@ -559,19 +787,33 @@ impl App {
         y
     }
 
-    fn wavelength_rows(&mut self, f: &mut Form, w: f32, mut y: f32, locked: bool) -> f32 {
+    pub(in crate::app) fn wavelength_rows(
+        &mut self,
+        f: &mut Form,
+        w: f32,
+        mut y: f32,
+        locked: bool,
+    ) -> f32 {
         let simulated = self.config.output.backend == BackendKind::Demo;
         f.enabled = !locked;
         f.label(rect(20., y, 89., H), "Wavelength");
-        f.text("wavelength", rect(114., y, 86., H), &mut self.wavelength_nm);
+        if f.text("wavelength", rect(114., y, 86., H), &mut self.wavelength_nm)
+            .changed()
+        {
+            self.wavelength_status = None;
+        }
         f.muted(rect(206., y, 22., H), "nm");
         if !simulated {
             f.label(rect(232., y, 46., H), "USB #");
-            f.text(
+            if f.text(
                 "wavelength-device",
                 rect(279., y, w - 290., H),
                 &mut self.wavelength_usb_device,
-            );
+            )
+            .changed()
+            {
+                self.wavelength_status = None;
+            }
         }
         y += ROW;
         let half = (w - 28.) / 2.;
@@ -584,7 +826,7 @@ impl App {
             device_ok && valid,
             Tone::Primary,
             Some(if valid {
-                "Write to the selected USB device and verify by readback"
+                "Write wavelength, preserve the current phase range, and verify by readback"
             } else {
                 "Enter an integer from 450 to 1600 nm"
             }),
@@ -604,5 +846,242 @@ impl App {
         };
         f.note(rect(20., y, w - 31., 22.), status, color);
         y + 28.
+    }
+
+    /// Custom SLM rows: name, resolution, encoding, refresh rate. Raster and
+    /// encoding changes keep the code range, reset code and full-scale
+    /// period consistent; Use Settings then clears the mode confirmation.
+    pub(in crate::app) fn custom_rows(
+        &mut self,
+        f: &mut Form,
+        w: f32,
+        mut y: f32,
+        locked: bool,
+    ) -> f32 {
+        use slm_device::encoding::PixelEncoding;
+        use slm_device::profile::{CUSTOM_RASTER_PX, CUSTOM_REFRESH_HZ};
+        let (lx, fx) = (20., 114.);
+        f.enabled = !locked;
+        let profile = &mut self.config.profile;
+        let Some(mut custom) = profile.custom.clone() else {
+            return y;
+        };
+        f.label(rect(lx, y, fx - lx - 6., H), "Name");
+        f.text(
+            "custom-name",
+            rect(fx, y, w - fx - 11., H),
+            &mut custom.name,
+        );
+        y += ROW;
+        f.label(rect(lx, y, fx - lx - 6., H), "Resolution");
+        let half = 70.;
+        let (min, max) = (
+            f64::from(*CUSTOM_RASTER_PX.start()),
+            f64::from(*CUSTOM_RASTER_PX.end()),
+        );
+        let raster = &mut profile.generation.raster;
+        f.integer(
+            "custom-width",
+            rect(fx, y, half, H),
+            &mut raster.width,
+            min,
+            max,
+        );
+        f.muted(rect(fx + half + 4., y, 12., H), "×");
+        f.integer(
+            "custom-height",
+            rect(fx + half + 18., y, half, H),
+            &mut raster.height,
+            min,
+            max,
+        );
+        f.muted(rect(fx + 2. * half + 24., y, 30., H), "px");
+        y += ROW;
+        f.label(rect(lx, y, fx - lx - 6., H), "Encoding");
+        let mut encoding = custom.encoding;
+        let options: Vec<(PixelEncoding, String, bool)> = PixelEncoding::ALL
+            .iter()
+            .map(|e| (*e, e.label().to_string(), true))
+            .collect();
+        f.combo(
+            "custom-encoding",
+            rect(fx, y, w - fx - 11., H),
+            &mut encoding,
+            &options,
+        );
+        y += ROW;
+        f.label(rect(lx, y, fx - lx - 6., H), "Refresh");
+        f.number(
+            "custom-refresh",
+            rect(fx, y, 96., H),
+            &mut custom.refresh_hz,
+            true,
+        );
+        f.muted(
+            rect(fx + 102., y, w - fx - 113., H),
+            format!(
+                "Hz ({}–{})",
+                CUSTOM_REFRESH_HZ.start(),
+                CUSTOM_REFRESH_HZ.end()
+            ),
+        );
+        y += ROW;
+        let encoding_changed = encoding != custom.encoding;
+        profile.custom = Some(custom);
+        if encoding_changed {
+            profile.set_custom_encoding(encoding);
+        }
+        f.note(
+            rect(lx, y, w - lx - 11., H),
+            "Resolution, refresh or encoding changes clear the mode confirmation.",
+            MUTED,
+        );
+        y + ROW
+    }
+
+    /// Thorlabs EXULUS USB rows: device, phase stroke (HDx), flips, test
+    /// pattern (HDx), Read / Set with a verified readback.
+    pub(in crate::app) fn exulus_rows(
+        &mut self,
+        f: &mut Form,
+        w: f32,
+        mut y: f32,
+        locked: bool,
+        kind: slm_device::exulus_usb::ExulusUsbKind,
+    ) -> f32 {
+        use slm_device::exulus_usb::PhaseStrokeMode;
+        let hd = kind.has_phase_stroke();
+        let (lx, fx) = (20., 114.);
+        let scan_w = 84.;
+        f.enabled = !locked;
+        f.label(rect(lx, y, fx - lx - 6., H), "USB device");
+        let mut options: Vec<(String, String, bool)> = self
+            .exulus
+            .devices
+            .iter()
+            .map(|d| {
+                let label = if d.description.is_empty() {
+                    d.serial.clone()
+                } else {
+                    format!("{} · {}", d.serial, d.description)
+                };
+                (d.serial.clone(), label, true)
+            })
+            .collect();
+        if !self.exulus.serial.is_empty() && !options.iter().any(|o| o.0 == self.exulus.serial) {
+            options.push((self.exulus.serial.clone(), self.exulus.serial.clone(), true));
+        }
+        let mut serial = self.exulus.serial.clone();
+        let closed = serial.is_empty().then(|| "Not scanned".to_string());
+        if f.combo_closed(
+            "exulus-serial",
+            rect(fx, y, w - fx - scan_w - 17., H),
+            &mut serial,
+            &options,
+            closed,
+        ) {
+            self.exulus.serial = serial;
+            self.exulus.status = None;
+        }
+        let scan = f.button_with(
+            rect(w - 11. - scan_w, y, scan_w, H),
+            "Scan USB",
+            true,
+            Tone::Neutral,
+            Some(&format!("List EXULUS devices with {}", kind.sdk_dll())),
+        );
+        y += ROW;
+        if hd {
+            f.label(rect(lx, y, fx - lx - 6., H), "Phase stroke");
+            f.combo(
+                "exulus-phase-stroke",
+                rect(fx, y, w - fx - 11., H),
+                &mut self.exulus.phase_stroke,
+                &[PhaseStrokeMode::FullWave, PhaseStrokeMode::HalfWave]
+                    .map(|m| (m, m.label().to_string(), true)),
+            );
+            y += ROW;
+        }
+        f.label(rect(lx, y, fx - lx - 6., H), "Panel flip");
+        f.check(rect(fx, y, 80., H), &mut self.exulus.flip_h, "H-flip");
+        f.check(rect(fx + 86., y, 80., H), &mut self.exulus.flip_v, "V-flip");
+        y += ROW;
+        let readback = self.config.profile.exulus_usb.clone();
+        if hd {
+            f.label(rect(lx, y, fx - lx - 6., H), "Test pattern");
+            let (text, color) = match readback.as_ref().and_then(|s| s.test_pattern) {
+                Some(true) => ("ON · HDMI input ignored", ERROR),
+                Some(false) => ("Off", TEXT),
+                None => ("Not read", MUTED),
+            };
+            f.value(rect(fx, y, 150., H), text, color);
+            f.muted(rect(fx + 154., y, w - fx - 165., H), "Set turns it off");
+            y += ROW;
+            f.check(
+                rect(lx, y, w - lx - 11., H),
+                &mut self.exulus.save_default,
+                "Save as device default after a verified Set",
+            );
+            y += ROW;
+        }
+        let half = (w - 28.) / 2.;
+        let serial_ok = slm_device::exulus_usb::validate_serial(self.exulus.serial.trim()).is_ok();
+        let read = f.button_with(
+            rect(11., y, half, H),
+            "Read USB",
+            serial_ok,
+            Tone::Neutral,
+            Some("Read the device settings over USB"),
+        );
+        let set_hint = if !serial_ok {
+            "Scan USB and choose a device first".to_string()
+        } else if hd {
+            format!(
+                "Write {}, flips and test pattern off{}, then read every value back",
+                self.exulus.phase_stroke.label(),
+                if self.exulus.save_default {
+                    "; save as default only if the readback matches"
+                } else {
+                    ""
+                }
+            )
+        } else {
+            "Write the flips, then read them back".to_string()
+        };
+        let write = f.button_with(
+            rect(17. + half, y, half, H),
+            "Set USB",
+            serial_ok,
+            Tone::Primary,
+            Some(&set_hint),
+        );
+        f.enabled = true;
+        if scan {
+            self.request_exulus(super::ExulusOp::List);
+        } else if read {
+            self.request_exulus(super::ExulusOp::Read);
+        } else if write {
+            self.request_exulus(super::ExulusOp::Write);
+        }
+        y += ROW;
+        let simulated = self.config.output.backend == BackendKind::Demo;
+        let (status, color) = match (&self.exulus.status, &readback) {
+            (Some((status, color)), _) => (status.clone(), *color),
+            (None, Some(state)) => (format!("Last readback: {}", state.summary()), MUTED),
+            (None, None) if simulated => (
+                format!("Simulated {}", super::ExulusPanel::kind_label(kind)),
+                MUTED,
+            ),
+            (None, None) => (
+                format!(
+                    "{} · disconnect video output first · needs {}",
+                    super::ExulusPanel::kind_label(kind),
+                    kind.dll_list()
+                ),
+                MUTED,
+            ),
+        };
+        f.note(rect(20., y, w - 31., 34.), &status, color);
+        y + 40.
     }
 }

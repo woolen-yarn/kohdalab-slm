@@ -1,22 +1,10 @@
 //! Operation tab forms: Uniform, Single Wave, Multi-Wave, Sweep and
 //! Experiment, with their shared period / phase / rotation / center rows.
 
-use super::H;
-use crate::app::{App, Discard, SweepBase, ui_text};
-use crate::layout::{Form, Tone, rect};
-use crate::theme::{AMBER, ERROR, MUTED, TEXT};
-use eframe::egui::{self, Pos2, Rect, Vec2};
-use slm_core::experiment::ExperimentDoc;
-use slm_core::heatmap::HeatmapKind;
-use slm_core::sweep::SweepTarget;
-use slm_core::units::format_number;
-use slm_core::{
-    AngleUnit, Geometry, PeriodUnit, PeriodValue, PhaseUnit, PhaseValue, WaveComponent, Waveform,
-};
-use std::path::PathBuf;
+use super::*;
 
 impl App {
-    pub(super) fn uniform_form(&mut self, ui: &mut egui::Ui, origin: Pos2, w: f32) {
+    pub(in crate::app) fn uniform_form(&mut self, ui: &mut egui::Ui, origin: Pos2, w: f32) {
         let max = self.config.profile.generation.max_code;
         let mut f = Form::new(ui, origin);
         f.label(rect(9., 9., 66., H), "Level");
@@ -32,7 +20,7 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn period_row(
+    pub(in crate::app) fn period_row(
         &mut self,
         f: &mut Form,
         id: &str,
@@ -64,7 +52,7 @@ impl App {
         let mut error = None;
         if unit != period.unit {
             match period.convert(unit, &optics) {
-                Ok(v) => *period = v,
+                Ok(v) => *period = snap_period(v),
                 Err(e) => error = Some(e),
             }
         }
@@ -82,20 +70,32 @@ impl App {
         }
     }
 
-    fn phase_unit_combo(f: &mut Form, id: &str, r: Rect, phase: &mut PhaseValue) {
+    pub(in crate::app) fn phase_unit_combo(
+        f: &mut Form,
+        id: &str,
+        r: Rect,
+        phase: &mut PhaseValue,
+    ) {
         let mut unit = phase.unit;
         let options: Vec<(PhaseUnit, String, bool)> = PhaseUnit::ALL
             .iter()
             .map(|u| (*u, u.suffix().to_string(), true))
             .collect();
         if f.combo(id, r, &mut unit, &options)
-            && let Ok(v) = phase.convert(unit)
+            && let Ok(mut v) = phase.convert(unit)
         {
+            v.value = snap_significant(v.value, 12);
             *phase = v;
         }
     }
 
-    fn rotation_row(f: &mut Form, id: &str, x: f32, y: f32, geometry: &mut Geometry) {
+    pub(in crate::app) fn rotation_row(
+        f: &mut Form,
+        id: &str,
+        x: f32,
+        y: f32,
+        geometry: &mut Geometry,
+    ) {
         f.number(
             &format!("{id}-rot"),
             rect(x, y, 88., H),
@@ -112,13 +112,20 @@ impl App {
             rect(x + 94., y, 72., H),
             &mut unit,
             &options,
-        ) && let Ok(v) = geometry.rotation.convert(unit)
+        ) && let Ok(mut v) = geometry.rotation.convert(unit)
         {
+            v.value = snap_significant(v.value, 12);
             geometry.rotation = v;
         }
     }
 
-    fn center_row(f: &mut Form, id: &str, x: f32, y: f32, geometry: &mut Geometry) {
+    pub(in crate::app) fn center_row(
+        f: &mut Form,
+        id: &str,
+        x: f32,
+        y: f32,
+        geometry: &mut Geometry,
+    ) {
         let [mut cx, mut cy] = geometry.center_offset_px;
         f.integer(
             &format!("{id}-cx"),
@@ -138,7 +145,7 @@ impl App {
         f.muted(rect(x + 132., y, 24., H), "px");
     }
 
-    pub(super) fn single_form(&mut self, ui: &mut egui::Ui, origin: Pos2, w: f32) {
+    pub(in crate::app) fn single_form(&mut self, ui: &mut egui::Ui, origin: Pos2, w: f32) {
         let mut f = Form::new(ui, origin);
         f.label(rect(9., 9., 66., H), "Period");
         self.period_row(
@@ -178,7 +185,7 @@ impl App {
 
     /// One row per Multi-Wave component: period + unit, waveform, phase +
     /// unit, remove.
-    fn component_rows(
+    pub(in crate::app) fn component_rows(
         f: &mut Form,
         components: &mut [WaveComponent],
         optics: &slm_core::Optics,
@@ -207,7 +214,7 @@ impl App {
                 &options,
             ) {
                 match c.period.convert(unit, optics) {
-                    Ok(v) => c.period = v,
+                    Ok(v) => c.period = snap_period(v),
                     Err(e) => *unit_error = Some(e),
                 }
             }
@@ -243,7 +250,7 @@ impl App {
         }
     }
 
-    pub(super) fn multi_form(&mut self, ui: &mut egui::Ui, origin: Pos2, w: f32) {
+    pub(in crate::app) fn multi_form(&mut self, ui: &mut egui::Ui, origin: Pos2, w: f32) {
         let optics = self.config.profile.generation.optics;
         let list = rect(origin.x + 9., origin.y + 9., w - 18., 92.);
         let mut remove = None;
@@ -327,7 +334,7 @@ impl App {
         self.validation_line(&mut f, w);
     }
 
-    fn sweep_targets(&self) -> Vec<SweepTarget> {
+    pub(in crate::app) fn sweep_targets(&self) -> Vec<SweepTarget> {
         match self.sweep.base {
             SweepBase::Uniform => vec![SweepTarget::UniformCode],
             SweepBase::Single => vec![
@@ -347,7 +354,7 @@ impl App {
         }
     }
 
-    pub(super) fn sweep_form(&mut self, ui: &mut egui::Ui, origin: Pos2, w: f32) {
+    pub(in crate::app) fn sweep_form(&mut self, ui: &mut egui::Ui, origin: Pos2, w: f32) {
         let mut f = Form::new(ui, origin);
         f.label(rect(9., 9., 66., H), "Base");
         let before = self.sweep.base;
@@ -443,14 +450,14 @@ impl App {
         }
     }
 
-    fn pick_save_path(&self) -> Option<PathBuf> {
-        rfd::FileDialog::new()
+    pub(in crate::app) fn pick_save_path(&self) -> Option<PathBuf> {
+        self.file_dialog("Save list")
             .add_filter("KohdaLab SLM experiment", &["json"])
             .set_file_name(format!("{}.json", self.experiment.experiment.name))
             .save_file()
     }
 
-    pub(super) fn experiment_form(&mut self, ui: &mut egui::Ui, origin: Pos2, w: f32) {
+    pub(in crate::app) fn experiment_form(&mut self, ui: &mut egui::Ui, origin: Pos2, w: f32) {
         let path = self
             .experiment
             .path
@@ -459,11 +466,15 @@ impl App {
         let can_open_file_dialog = self.lease_block().is_none();
         let mut f = Form::new(ui, origin);
         f.label(rect(9., 9., 66., H), "Name");
-        f.text(
+        if f.text(
             "experiment-name",
             rect(81., 9., 200., H),
             &mut self.experiment.experiment.name,
-        );
+        )
+        .changed()
+        {
+            self.experiment.dirty = true;
+        }
         if self.experiment.dirty {
             f.value(rect(289., 9., 80., H), "unsaved", AMBER);
         }
@@ -482,7 +493,9 @@ impl App {
         let export = f.button(
             rect(81. + bw + 6., 105., bw, H),
             "Export…",
-            can_open_file_dialog && !self.experiment.experiment.items.is_empty(),
+            can_open_file_dialog
+                && !self.experiment.experiment.items.is_empty()
+                && self.export_job.is_none(),
         );
         f.label(rect(9., 137., 66., H), "PNG");
         let mut x = 81.;
@@ -500,6 +513,25 @@ impl App {
                 }
             }
             x += width + 6.;
+        }
+        if let Some((done, total)) = self.export_progress {
+            f.value(
+                rect(81. + 2. * (bw + 6.), 105., 140., H),
+                if self.export_job.as_ref().is_some_and(|j| j.cancellable) {
+                    format!("Exporting {done}/{total}")
+                } else {
+                    "Saving file…".into()
+                },
+                TEAL,
+            );
+            if f.button(
+                rect(81. + 2. * (bw + 6.) + 144., 105., 110., H),
+                "Cancel Export",
+                self.export_job.as_ref().is_some_and(|j| j.cancellable),
+            ) && let Some(job) = &self.export_job
+            {
+                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         let mut discard = None;
         if let Some(action) = self.confirm_discard {
@@ -541,7 +573,8 @@ impl App {
                 self.confirm_discard = Some(Discard::Open)
             }
             Some("Open List…") => {
-                if let Some(p) = rfd::FileDialog::new()
+                if let Some(p) = self
+                    .file_dialog("Open list")
                     .add_filter("KohdaLab SLM experiment", &["json"])
                     .pick_file()
                 {
@@ -574,7 +607,8 @@ impl App {
                     self.reveal_row = None;
                 }
                 Discard::Open => {
-                    if let Some(p) = rfd::FileDialog::new()
+                    if let Some(p) = self
+                        .file_dialog("Open list")
                         .add_filter("KohdaLab SLM experiment", &["json"])
                         .pick_file()
                     {
@@ -584,16 +618,18 @@ impl App {
             }
         }
         if import
-            && let Some(files) = rfd::FileDialog::new()
-                .add_filter("Santec CSV", &["csv"])
+            && let Some(files) = self
+                .file_dialog("Import CSV")
+                .add_filter("Pattern CSV (Y/X)", &["csv"])
                 .pick_files()
         {
             for file in files {
                 self.import_csv(&file);
             }
         }
-        if export && let Some(dir) = rfd::FileDialog::new().pick_folder() {
-            self.export_experiment(&dir);
+        if export && let Some(dir) = self.file_dialog("Export folder").pick_folder() {
+            self.dialog_dirs.insert("Export folder".into(), dir.clone());
+            self.export_experiment(&dir.join(format!("slm-export-{}", new_id())));
         }
     }
 }

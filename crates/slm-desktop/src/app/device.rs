@@ -1,25 +1,175 @@
-//! Device workflow: wavelength and display requests, worker events, and the
-//! connect / disconnect / reset / apply actions with their block reasons.
+//! Device workflow: wavelength, EXULUS USB and display requests, worker
+//! events, and the connect / disconnect / reset / apply actions with their
+//! block reasons.
 
-use super::{App, AppliedRecord, ApplyStatus, Level};
-use crate::theme::{AMBER, ERROR, TEAL};
-use slm_core::PatternSpec;
-use slm_device::backend::BackendKind;
-use slm_device::display::{OutputRequirements, check_output};
-use slm_device::worker::DeviceState;
-use slm_device::{ApplyItem, Command, Event, FrameSource};
+use super::*;
 
 impl App {
     /// Device, display, mode and profile edits are locked: output is open,
-    /// a wavelength operation runs, or external control holds the device.
-    pub(super) fn device_busy(&self) -> bool {
-        self.wavelength_busy
+    /// a USB operation runs, or external control holds the device.
+    pub(in crate::app) fn device_busy(&self) -> bool {
+        self.shut_down
+            || self.usb_busy()
             || !matches!(self.device_state, DeviceState::Disconnected)
             || self.lease_block().is_some()
     }
 
-    pub(super) fn request_wavelength(&mut self, write: bool) {
-        if self.device_busy() {
+    /// A USB SDK helper (Santec wavelength or EXULUS) is running.
+    pub fn usb_busy(&self) -> bool {
+        self.wavelength_busy || self.exulus.busy
+    }
+
+    /// Start an EXULUS USB list, read or write for the current model.
+    pub fn request_exulus(&mut self, op: ExulusOp) {
+        let Some(kind) = self.config.profile.model.usb_exulus_kind() else {
+            return;
+        };
+        if self.device_busy() || self.usb_model_pending {
+            return;
+        }
+        let serial = self.exulus.serial.trim().to_string();
+        let action = match op {
+            ExulusOp::List => ExulusUsbAction::List,
+            ExulusOp::Read => ExulusUsbAction::Read { serial },
+            ExulusOp::Write => ExulusUsbAction::Write {
+                serial,
+                phase_stroke: kind.has_phase_stroke().then_some(self.exulus.phase_stroke),
+                flip_h: self.exulus.flip_h,
+                flip_v: self.exulus.flip_v,
+                // The SLM ignores HDMI while its test pattern is on.
+                test_pattern_off: kind.has_phase_stroke(),
+                save_default: kind.has_phase_stroke() && self.exulus.save_default,
+            },
+        };
+        let request = ExulusUsbRequest { kind, action };
+        if let Err(e) = slm_device::exulus_usb::validate_request(&request) {
+            self.exulus.status = Some((e, ERROR));
+            return;
+        }
+        let write = request.action.is_write();
+        let command = Command::ExulusUsb {
+            backend: self.config.output.backend,
+            request,
+        };
+        match self.worker.send(command) {
+            Ok(()) => {
+                self.exulus.busy = true;
+                // Until the readback confirms it, the recorded state is stale.
+                if write && self.records_usb_readback() {
+                    self.config_dirty |= self.config.profile.exulus_usb.take().is_some();
+                }
+                self.exulus.status = Some((
+                    match op {
+                        ExulusOp::List => "Scanning USB…",
+                        ExulusOp::Read => "Reading EXULUS…",
+                        ExulusOp::Write => "Writing EXULUS, then reading back…",
+                    }
+                    .into(),
+                    AMBER,
+                ));
+            }
+            Err(error) => self.exulus.status = Some((error, ERROR)),
+        }
+    }
+
+    /// Readbacks go into the profile for real hardware, and in `--demo`;
+    /// a simulated readback never enters a real config.
+    pub(in crate::app) fn records_usb_readback(&self) -> bool {
+        self.config.output.backend != BackendKind::Demo || self.demo
+    }
+
+    pub(in crate::app) fn exulus_result(
+        &mut self,
+        request: ExulusUsbRequest,
+        result: Result<ExulusUsbResult, String>,
+    ) {
+        self.exulus.busy = false;
+        let simulated = self.config.output.backend == BackendKind::Demo;
+        match result {
+            Ok(ExulusUsbResult::Devices(devices)) => {
+                if !devices.iter().any(|d| d.serial == self.exulus.serial) {
+                    self.exulus.serial = devices
+                        .first()
+                        .map(|d| d.serial.clone())
+                        .unwrap_or_default();
+                }
+                let text = match devices.len() {
+                    0 => "No EXULUS found on USB".to_string(),
+                    1 => "1 EXULUS found on USB".to_string(),
+                    n => format!("{n} EXULUS found on USB; choose one"),
+                };
+                let color = if devices.is_empty() { AMBER } else { TEAL };
+                self.push_log(Level::Info, text.clone());
+                self.exulus.devices = devices;
+                self.exulus.status = Some((text, color));
+            }
+            Ok(ExulusUsbResult::State(state)) => {
+                if self.records_usb_readback() {
+                    self.config_dirty |= self.config.profile.exulus_usb.as_ref() != Some(&state);
+                    self.config.profile.exulus_usb = Some(state.clone());
+                }
+                self.exulus.adopt(&state);
+                let source = if simulated {
+                    "Simulated readback"
+                } else {
+                    "USB readback"
+                };
+                let saved = matches!(
+                    request.action,
+                    ExulusUsbAction::Write {
+                        save_default: true,
+                        ..
+                    }
+                );
+                self.journal_event(
+                    "exulus_usb_readback",
+                    serde_json::json!({
+                        "kind": request.kind,
+                        "write": request.action.is_write(),
+                        "saved_default": saved,
+                        "simulated": simulated,
+                        "state": state,
+                    }),
+                );
+                let deviations = state.deviations();
+                let mut text = format!("{source}: {}", state.summary());
+                if saved {
+                    text.push_str(" · saved as device default");
+                }
+                let (color, level) = if state.test_pattern_on() {
+                    text.push_str(". The SLM ignores HDMI while its test pattern is on.");
+                    (ERROR, Level::Error)
+                } else if !deviations.is_empty() {
+                    text.push_str(&format!(
+                        ". Differs from Full Wave, no flip: {}.",
+                        deviations.join(", ")
+                    ));
+                    (AMBER, Level::Warn)
+                } else {
+                    (TEAL, Level::Info)
+                };
+                self.push_log(level, text.clone());
+                self.exulus.status = Some((text, color));
+            }
+            Err(error) => {
+                self.push_log(Level::Error, format!("EXULUS USB: {error}"));
+                self.exulus.status = Some((error, ERROR));
+            }
+        }
+    }
+
+    pub(in crate::app) fn initial_wavelength_nm(recorded: Option<f64>) -> String {
+        let range = slm_device::wavelength::SANTEC_WAVELENGTH_NM;
+        recorded
+            .filter(|nm| nm.fract() == 0. && range.contains(&(*nm as u32)))
+            .map_or_else(String::new, |nm| nm.to_string())
+    }
+
+    pub(in crate::app) fn request_wavelength(&mut self, write: bool) {
+        if self.device_busy()
+            || self.usb_model_pending
+            || !self.config.profile.model.usb_wavelength()
+        {
             return;
         }
         let Some(usb_device) = self.wavelength_device_number() else {
@@ -41,6 +191,10 @@ impl App {
         match self.worker.send(command) {
             Ok(()) => {
                 self.wavelength_busy = true;
+                if write && self.config.output.backend == BackendKind::WindowsDisplay {
+                    self.config_dirty |= self.config.profile.device_wavelength_nm.take().is_some();
+                    self.config_dirty |= self.config.profile.device_phase_raw.take().is_some();
+                }
                 self.wavelength_status = Some((
                     if write {
                         "Writing wavelength…"
@@ -55,7 +209,7 @@ impl App {
         }
     }
 
-    pub(super) fn wavelength_target(&self) -> Option<u32> {
+    pub(in crate::app) fn wavelength_target(&self) -> Option<u32> {
         self.wavelength_nm
             .trim()
             .parse()
@@ -63,7 +217,7 @@ impl App {
             .filter(|nm| slm_device::wavelength::SANTEC_WAVELENGTH_NM.contains(nm))
     }
 
-    pub(super) fn wavelength_device_number(&self) -> Option<u32> {
+    pub(in crate::app) fn wavelength_device_number(&self) -> Option<u32> {
         self.wavelength_usb_device
             .trim()
             .parse()
@@ -75,6 +229,42 @@ impl App {
         let _ = self.worker.send(Command::ListDisplays {
             backend: self.config.output.backend,
         });
+    }
+
+    /// After the model changed: the input-mode confirmation belonged to the
+    /// previous model and is dropped, so output stays blocked until the
+    /// operator checks the new SLM.
+    pub(in crate::app) fn model_changed(&mut self) {
+        let model = self.config.profile.model;
+        if self.config.output.confirmed_mode.take().is_some() {
+            self.config_dirty = true;
+        }
+        self.mode_ack = false;
+        self.mode_choice = model.default_video_mode().mode;
+        self.push_log(
+            Level::Info,
+            format!(
+                "SLM model set to {}; confirm its input mode again. Patterns made for another model are refused at Apply.",
+                self.config.profile.display_label()
+            ),
+        );
+    }
+
+    /// A Custom SLM's raster, refresh rate or encoding changed: the old
+    /// confirmation no longer describes the SLM.
+    pub(in crate::app) fn custom_slm_changed(&mut self) {
+        if self.config.output.confirmed_mode.take().is_some() {
+            self.config_dirty = true;
+        }
+        self.mode_ack = false;
+        self.mode_choice = self.config.profile.default_video_mode().mode;
+        self.push_log(
+            Level::Warn,
+            format!(
+                "{}: resolution, refresh rate or encoding changed; confirm the input mode again. Patterns made for the old settings are refused at Apply.",
+                self.config.profile.display_label()
+            ),
+        );
     }
 
     // ----- worker events ------------------------------------------------
@@ -102,9 +292,18 @@ impl App {
                         }
                     }
                 }
+                Event::Shown(shown) => {
+                    self.shown_output = Some(shown);
+                }
+                Event::OutputChecked { at_unix_ms } => {
+                    self.last_output_check_ms = Some(at_unix_ms);
+                }
                 Event::State(state) => {
+                    self.journal_event("device_state", serde_json::json!({"state":format!("{state:?}"), "profile":self.config.profile}));
                     if !state.is_connected() {
                         self.queued_row = None;
+                        self.last_output_check_ms = None;
+                        self.shown_output = None;
                     }
                     if let DeviceState::Unknown { reason } = &state {
                         if let Some((_, record)) = self.pending.take() {
@@ -147,6 +346,7 @@ impl App {
                         Level::Info,
                         format!("Applied {label}: {}", receipt.verification.label()),
                     );
+                    self.journal_event("applied", serde_json::json!({"request":request, "item_id":record.item_id, "label":record.label, "summary":record.summary, "spec":record.spec, "receipt":receipt, "profile":self.config.profile}));
                     self.status = ApplyStatus::Applied(record, receipt);
                 }
                 Event::ApplyFailed {
@@ -179,6 +379,7 @@ impl App {
                             }
                         ),
                     );
+                    self.journal_event("apply_failed", serde_json::json!({"request":request, "item_id":record.item_id, "error":error, "output_known":output_known}));
                     if !output_known && self.output_unverified.is_none() {
                         self.output_unverified = Some(error.clone());
                     }
@@ -192,16 +393,36 @@ impl App {
                 Event::Wavelength(result) => {
                     self.wavelength_busy = false;
                     let (text, color, level) = match result {
-                        Ok(nm) => {
-                            self.wavelength_nm = nm.to_string();
-                            let value = Some(f64::from(nm));
-                            self.config_dirty |= self.config.profile.device_wavelength_nm != value;
-                            self.config.profile.device_wavelength_nm = value;
-                            let source = if self.config.output.backend == BackendKind::Demo {
+                        Ok(reading) => {
+                            let nm = reading.nm;
+                            let simulated = self.config.output.backend == BackendKind::Demo;
+                            if !simulated || self.demo {
+                                self.wavelength_nm = nm.to_string();
+                                let value = Some(f64::from(nm));
+                                self.config_dirty |=
+                                    self.config.profile.device_wavelength_nm != value;
+                                self.config.profile.device_wavelength_nm = value;
+                            }
+                            let source = if simulated {
                                 "Simulated readback"
                             } else {
                                 "USB readback"
                             };
+                            if !simulated || self.demo {
+                                self.config_dirty |=
+                                    self.config.profile.device_phase_raw != reading.phase_bits;
+                                self.config.profile.device_phase_raw = reading.phase_bits;
+                            }
+                            self.journal_event(
+                                "wavelength_readback",
+                                serde_json::json!({"nm": nm, "phase_raw":reading.phase_bits}),
+                            );
+                            if let Some(bits) = reading.phase_bits {
+                                self.push_log(
+                                    Level::Info,
+                                    format!("Maximum phase readback (SDK raw): 0x{bits:08X}"),
+                                );
+                            }
                             (format!("{source}: {nm} nm"), TEAL, Level::Info)
                         }
                         Err(error) => (error, ERROR, Level::Error),
@@ -209,14 +430,7 @@ impl App {
                     self.push_log(level, text.clone());
                     self.wavelength_status = Some((text, color));
                 }
-                Event::Log(text) => {
-                    let level = if text.contains("refused") || text.contains("failed") {
-                        Level::Warn
-                    } else {
-                        Level::Info
-                    };
-                    self.push_log(level, text);
-                }
+                Event::ExulusUsb { request, result } => self.exulus_result(request, result),
                 Event::ConnectDone { request, result } => {
                     self.finish_connect_job(request, &result);
                 }
@@ -240,6 +454,14 @@ impl App {
                     self.disconnecting = false;
                     self.finish_close_job(request, &report);
                 }
+                Event::Log(text) => {
+                    let level = if text.contains("refused") || text.contains("failed") {
+                        Level::Warn
+                    } else {
+                        Level::Info
+                    };
+                    self.push_log(level, text);
+                }
             }
         }
     }
@@ -249,7 +471,7 @@ impl App {
     /// Manual mutations are refused while external control holds the lease
     /// (or its operation/cleanup is still pending). Stop and Take control
     /// in the External control row stay available.
-    fn manual_refused(&mut self) -> bool {
+    pub(in crate::app) fn manual_refused(&mut self) -> bool {
         match self.lease_block() {
             Some(reason) => {
                 self.push_log(Level::Warn, format!("Not done: {reason}."));
@@ -268,12 +490,23 @@ impl App {
     /// Connect to the GUI's selected display with the confirmed input mode
     /// (the worker re-checks both before anything is drawn). Returns the
     /// worker request acknowledged by `ConnectDone`.
-    pub(super) fn send_connect(&mut self) -> Option<u64> {
+    pub(in crate::app) fn send_connect(&mut self) -> Option<u64> {
         let Some(display) = self.config.output.display.clone() else {
             self.push_log(Level::Warn, "Select an output display first.");
             return None;
         };
         self.push_log(Level::Info, format!("Connecting to {}…", display.label()));
+        if let Some(usb) = &self.config.profile.exulus_usb
+            && !usb.deviations().is_empty()
+        {
+            self.push_log(
+                Level::Warn,
+                format!(
+                    "Last EXULUS USB readback: {}. Check it before measuring.",
+                    usb.deviations().join(", ")
+                ),
+            );
+        }
         let request = self.worker.request_id();
         self.worker
             .send(Command::Connect {
@@ -295,7 +528,7 @@ impl App {
     }
 
     /// The worker's reset-then-close path; acknowledged by `DisconnectDone`.
-    pub(super) fn send_disconnect(&mut self) -> Option<u64> {
+    pub(in crate::app) fn send_disconnect(&mut self) -> Option<u64> {
         self.queued_row = None;
         let request = self.worker.request_id();
         // A disconnect from `Disconnected` emits no state event, so only an
@@ -311,14 +544,17 @@ impl App {
         sent.then_some(request)
     }
 
+    /// GUI Reset Pattern: refused while the Apply gate is closed (device
+    /// state, a pending apply or external control).
     pub fn reset_pattern(&mut self) {
-        if !self.manual_refused() {
-            self.send_reset();
+        if self.manual_refused() || self.apply_block().is_some() {
+            return;
         }
+        self.send_reset();
     }
 
     /// Show the uniform reset code; acknowledged by `Applied`/`ApplyFailed`.
-    pub(super) fn send_reset(&mut self) -> Option<u64> {
+    pub(in crate::app) fn send_reset(&mut self) -> Option<u64> {
         if self.pending.is_some() {
             return None;
         }
@@ -332,6 +568,7 @@ impl App {
                 code: self.config.profile.reset_code,
             }),
         };
+        self.journal_event("apply_requested", serde_json::json!({"request":request, "item_id":record.item_id, "label":record.label, "summary":record.summary, "spec":record.spec, "profile":self.config.profile}));
         self.status = ApplyStatus::Applying(record.clone());
         self.pending = Some((request, record));
         if self.worker.send(Command::Reset { request }).is_err() {
@@ -347,7 +584,7 @@ impl App {
         }
     }
 
-    pub(super) fn send_spec(&mut self, label: String, spec: PatternSpec) -> Option<u64> {
+    pub(in crate::app) fn send_spec(&mut self, label: String, spec: PatternSpec) -> Option<u64> {
         let profile = self.config.profile.generation;
         let record = AppliedRecord {
             label: label.clone(),
@@ -366,7 +603,11 @@ impl App {
     }
 
     /// Returns the worker request acknowledged by `Applied`/`ApplyFailed`.
-    fn send_apply(&mut self, record: AppliedRecord, item: ApplyItem) -> Option<u64> {
+    pub(in crate::app) fn send_apply(
+        &mut self,
+        record: AppliedRecord,
+        item: ApplyItem,
+    ) -> Option<u64> {
         if self.pending.is_some() {
             self.push_log(
                 Level::Warn,
@@ -392,7 +633,8 @@ impl App {
         self.send_experiment_item(index);
     }
 
-    pub(super) fn send_experiment_item(&mut self, index: usize) -> Option<u64> {
+    /// Apply a list row; the caller has checked the gate.
+    pub(in crate::app) fn send_experiment_item(&mut self, index: usize) -> Option<u64> {
         let item = self.experiment.experiment.items.get(index).cloned()?;
         self.set_selection(Some(index));
         self.reveal_row = Some(index);
@@ -418,9 +660,9 @@ impl App {
         )
     }
 
-    pub(super) fn connect_block(&self) -> Option<String> {
-        if self.wavelength_busy {
-            return Some("Wait for the wavelength operation to finish".into());
+    pub(in crate::app) fn connect_block(&self) -> Option<String> {
+        if self.usb_busy() {
+            return Some("Wait for the USB operation to finish".into());
         }
         if self.pending.is_some() {
             return Some("Waiting for the device".into());
@@ -432,7 +674,7 @@ impl App {
             &OutputRequirements {
                 width: raster.width,
                 height: raster.height,
-                mode: self.config.confirmed_mode(),
+                video: self.config.confirmed_video(),
             },
             self.remote_session,
         )
@@ -441,13 +683,15 @@ impl App {
     }
 
     /// Why the manual Apply controls are disabled.
-    pub(super) fn apply_block(&self) -> Option<&'static str> {
+    pub(in crate::app) fn apply_block(&self) -> Option<&'static str> {
         self.lease_block().or_else(|| self.device_apply_block())
     }
 
     /// Why no pattern can be sent at all (manual or external).
-    pub(super) fn device_apply_block(&self) -> Option<&'static str> {
-        if self.pending.is_some() {
+    pub(in crate::app) fn device_apply_block(&self) -> Option<&'static str> {
+        if self.shut_down {
+            Some("Output session is shutting down")
+        } else if self.pending.is_some() {
             Some("Applying… wait for the result")
         } else if matches!(self.device_state, DeviceState::Unknown { .. }) {
             Some("Output unknown: disconnect, reselect and reconnect")

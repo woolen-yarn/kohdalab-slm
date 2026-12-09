@@ -1,36 +1,39 @@
 //! Shared experiment list card below the operation card: row captions, the
 //! preview status lines, and selecting, applying, reordering and removing rows.
 
-use super::HEADER_FILL;
-use crate::app::{App, ApplyStatus, ui_text};
-use crate::layout::{Form, Tone, rect};
-use crate::theme::{self, AMBER, BORDER, ERROR, MUTED, TEAL, TEXT};
-use eframe::egui::{self, Color32, Pos2, Rect, RichText, Vec2};
-use slm_core::experiment::ExperimentItem;
-use slm_core::units::format_number;
-use slm_device::worker::DeviceState;
+use super::*;
 
 impl App {
     // ----- shared list ---------------------------------------------------
 
-    fn pattern_label(item: &ExperimentItem) -> String {
+    pub(in crate::app) fn pattern_label(item: &ExperimentItem) -> String {
         item.sweep.as_ref().map_or_else(
-            || item.label.clone(),
+            || {
+                if matches!(item.label.as_str(), "Single Wave" | "Multi-Wave") {
+                    format!("{} · {}", item.label, item.summary())
+                } else {
+                    item.label.clone()
+                }
+            },
             |sweep| {
                 let unit = ui_text(&sweep.unit);
-                format!("{} {unit}", format_number(sweep.value))
-                    .trim_end()
-                    .into()
+                format!(
+                    "{} = {} {unit}",
+                    sweep.target_label,
+                    format_number(sweep.value)
+                )
+                .trim_end()
+                .into()
             },
         )
     }
 
-    pub(super) fn row_caption(&self, index: usize) -> String {
+    pub(in crate::app) fn row_caption(&self, index: usize) -> String {
         let item = &self.experiment.experiment.items[index];
         format!("Row #{} · {}", index + 1, Self::pattern_label(item))
     }
 
-    pub(super) fn preview_status(&self) -> [(String, Color32); 3] {
+    pub(in crate::app) fn preview_status(&self) -> [(String, Color32); 3] {
         let selected = self.selected.map_or_else(
             || "Selected · none".into(),
             |index| format!("Selected · {}", self.row_caption(index)),
@@ -63,7 +66,7 @@ impl App {
         [(selected, TEXT), in_progress, applied]
     }
 
-    fn output_caption(&self, item_id: Option<&str>, fallback: &str) -> String {
+    pub(in crate::app) fn output_caption(&self, item_id: Option<&str>, fallback: &str) -> String {
         item_id
             .and_then(|id| {
                 self.experiment
@@ -76,7 +79,13 @@ impl App {
     }
 
     /// Shared list for selecting, applying and editing patterns.
-    pub(super) fn list_card(&mut self, ui: &mut egui::Ui, origin: Pos2, w: f32, height: f32) {
+    pub(in crate::app) fn list_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        origin: Pos2,
+        w: f32,
+        height: f32,
+    ) {
         let n = self.experiment.experiment.items.len();
         let showing = self.showing_index();
         let unknown = matches!(self.device_state, DeviceState::Unknown { .. });
@@ -95,6 +104,7 @@ impl App {
         let block = self.apply_block();
         let mut apply = None;
         let remove;
+        let mut undo = false;
         {
             let mut f = Form::new(ui, origin);
             f.group(rect(0., 0., w, height), "Patterns");
@@ -138,7 +148,7 @@ impl App {
                 "Apply Row",
                 block.is_none() && self.selected.is_some(),
                 Tone::Primary,
-                Some(block.unwrap_or("Apply the focused list row")),
+                Some(block.unwrap_or("Apply the focused list row · Ctrl/Cmd+Enter")),
             ) {
                 apply = self.selected;
             }
@@ -151,7 +161,7 @@ impl App {
             }
 
             let footer = height - 34.;
-            let half = (w - 28.) / 2.;
+            let half = (w - 34.) / 3.;
             remove = f.button_with(
                 rect(11., footer, half, 24.),
                 "Remove Selected",
@@ -159,7 +169,20 @@ impl App {
                 Tone::Neutral,
                 Some("Remove selected rows from the list"),
             );
-            if f.button(rect(17. + half, footer, half, 24.), "Remove All…", n > 0) {
+            if f.button(
+                rect(17. + half, footer, half, 24.),
+                "Undo Remove",
+                self.undo_removed
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &self.experiment.experiment.id),
+            ) {
+                undo = true;
+            }
+            if f.button(
+                rect(23. + 2. * half, footer, half, 24.),
+                "Remove All…",
+                n > 0,
+            ) {
                 self.confirm_remove_all = true;
             }
         }
@@ -393,6 +416,9 @@ impl App {
         if clicked.is_some() || apply.is_some() {
             keyboard.request_focus();
             ui.memory_mut(lock_arrows);
+        }
+        if undo {
+            self.undo_remove();
         }
         if remove {
             self.remove_rows(false);

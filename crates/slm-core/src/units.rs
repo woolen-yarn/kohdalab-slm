@@ -141,7 +141,7 @@ impl PeriodValue {
     /// Value in `unit` for display; `∞` for a period at `q = 0`.
     pub fn display_in(&self, unit: PeriodUnit, optics: &Optics) -> String {
         match self.convert(unit, optics) {
-            Ok(v) => format_number(v.value),
+            Ok(v) => format_display(v.value),
             Err(_) if self.validate().is_ok() && optics.validate().is_ok() => "∞".into(),
             Err(_) => "—".into(),
         }
@@ -259,22 +259,60 @@ impl AngleValue {
     }
 }
 
-/// Compact, round-trippable display: up to 10 significant digits.
+/// Compact, round-trippable display: up to 10 significant digits. Used for
+/// values the user typed and for records (labels in files, journal).
 pub fn format_number(value: f64) -> String {
-    if value == 0. {
-        return "0".into();
+    format_significant(value, 10)
+}
+
+/// Display of derived values (unit conversions, axis scales, the Applied
+/// table): 6 significant digits, trailing zeros removed. Display only; the
+/// stored value keeps full precision.
+pub fn format_display(value: f64) -> String {
+    format_significant(value, 6)
+}
+
+/// `value` with at most `digits` significant digits, trailing zeros removed;
+/// scientific notation outside 1e-4 ≤ |value| < 1e10.
+pub fn format_significant(value: f64, digits: usize) -> String {
+    if value == 0. || !value.is_finite() {
+        return if value == 0. {
+            "0".into()
+        } else {
+            value.to_string()
+        };
     }
-    let magnitude = value.abs().log10().floor() as i32;
+    let digits = digits.clamp(1, 17);
+    // Round first so 9.9999996 at 6 digits becomes 10, not "10.00000".
+    let rounded = snap_significant(value, digits);
+    let magnitude = rounded.abs().log10().floor() as i32;
     if !(-4..10).contains(&magnitude) {
-        return format!("{value:.6e}");
+        let text = format!("{rounded:.prec$e}", prec = digits - 1);
+        let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+        let mantissa = if mantissa.contains('.') {
+            mantissa.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            mantissa
+        };
+        return format!("{mantissa}e{exponent}");
     }
-    let decimals = (9 - magnitude).clamp(0, 12) as usize;
-    let text = format!("{value:.decimals$}");
+    let decimals = (digits as i32 - 1 - magnitude).clamp(0, 17) as usize;
+    let text = format!("{rounded:.decimals$}");
     if text.contains('.') {
         text.trim_end_matches('0').trim_end_matches('.').to_string()
     } else {
         text
     }
+}
+
+/// Round to `digits` significant digits (decimal), e.g. to strip float noise
+/// from a unit conversion: `snap_significant(199.99999999999997, 12) == 200`.
+pub fn snap_significant(value: f64, digits: usize) -> f64 {
+    if value == 0. || !value.is_finite() {
+        return value;
+    }
+    let text = format!("{value:.prec$e}", prec = digits.clamp(1, 17) - 1);
+    text.parse().unwrap_or(value)
 }
 
 #[cfg(test)]
@@ -342,5 +380,16 @@ mod tests {
         assert_eq!(format_number(0.30000000000000004), "0.3");
         assert_eq!(format_number(1023.), "1023");
         assert_eq!(format_number(0.0666666666666), "0.06666666667");
+        assert_eq!(format_display(9.973333333333334), "9.97333");
+        assert_eq!(format_display(0.6299985268), "0.629999");
+        assert_eq!(format_display(9.9999996), "10");
+        assert_eq!(format_display(200.), "200");
+        assert_eq!(format_display(-0.000012345678), "-1.23457e-5");
+        assert_eq!(format_display(123456789012.), "1.23457e11");
+        assert_eq!(snap_significant(199.99999999999997, 12), 200.);
+        assert_eq!(snap_significant(0.1 + 0.2, 12), 0.3);
+        // A real value is kept to 12 digits (relative change ≤ 5e-13).
+        let v = 9.973333333333334;
+        assert!((snap_significant(v, 12) - v).abs() / v < 1e-12);
     }
 }

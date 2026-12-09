@@ -1,40 +1,62 @@
-//! Input Pattern preview (current source, sweep validation, render results,
-//! saving), the startup window fit and the demo launch capture.
+//! Input Pattern and SLM Output previews (current source, sweep validation,
+//! render results, saving), the startup window fit and the demo launch capture.
 
-use super::{App, ApplyStatus, Level, SweepBase, Tab, ui_text};
-use eframe::egui;
-use slm_core::sweep::SweepTarget;
-use slm_core::units::format_number;
-use std::time::Duration;
+use super::*;
 
 impl App {
-    pub(super) fn save_preview(&mut self, png: bool) {
+    pub fn save_preview_to(&mut self, path: &Path, kind: SaveKind) {
+        if self.export_job.is_some() {
+            return;
+        }
         let Some((_, source, caption)) = self.current_preview() else {
             return;
         };
-        let (name, extension) = if png {
-            ("SLM code heatmap", "png")
-        } else {
-            ("Santec CSV", "csv")
+        let colormap = self.config.preview_colormap;
+        let path = path.to_path_buf();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::spawn(move || {
+            let result = source.save_to(&path, kind, colormap).map(|()| vec![path]);
+            let _ = sender.send(ExportEvent::Finished(result));
+        });
+        self.export_progress = Some((0, 1));
+        self.export_job = Some(ExportJob {
+            receiver,
+            cancel,
+            cancellable: false,
+        });
+        self.push_log(Level::Info, format!("Saving {caption}…"));
+    }
+
+    pub(in crate::app) fn save_preview(&mut self, kind: SaveKind) {
+        if self.export_job.is_some() {
+            return;
+        }
+        let Some((_, _, caption)) = self.current_preview() else {
+            return;
         };
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name(format!("pattern.{extension}"))
+        let (name, extension) = kind.filter();
+        let filename: String = caption
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(80)
+            .collect();
+        let Some(path) = self
+            .file_dialog("Save pattern")
+            .set_file_name(format!("{filename}.{extension}"))
             .add_filter(name, &[extension])
             .save_file()
         else {
             return;
         };
-        let result = source.save_to(&path, png);
-        match result {
-            Ok(()) => self.push_log(
-                Level::Info,
-                format!("Saved {caption} to {}", path.display()),
-            ),
-            Err(error) => self.push_log(
-                Level::Error,
-                format!("Save {} failed: {error}", path.display()),
-            ),
-        }
+        self.remember_directory("Save pattern", &path);
+        self.save_preview_to(&path, kind);
     }
 
     /// What the Input Pattern area shows for the current tab: the key, the
@@ -104,7 +126,10 @@ impl App {
             }
             Tab::Experiment => item_source(self.selected?)?,
         };
-        Some((source.key(), source, caption))
+        // The colormap is part of the image key (a change re-renders), but
+        // not of the source, so codes and digests never depend on it.
+        let key = format!("{}-{:?}", source.key(), self.config.preview_colormap);
+        Some((key, source, caption))
     }
 
     /// Every sweep value validated against the profile; cached per draft.
@@ -127,6 +152,32 @@ impl App {
         result
     }
 
+    /// The frame on the SLM display as a preview source; `None` when
+    /// nothing is known to be shown (not connected, output unknown).
+    pub fn output_preview_source(&self) -> Option<(String, crate::preview::PreviewSource, String)> {
+        let shown = self.shown_output.as_ref()?;
+        let digest = shown.receipt.digest.clone();
+        let source = crate::preview::PreviewSource::Output {
+            frame: shown.frame.clone(),
+            digest: digest.clone(),
+            max_code: shown.max_code,
+        };
+        // Display name only (the model is in the Output group), then the
+        // draw time.
+        let display = shown.display.split(" · ").next().unwrap_or(&shown.display);
+        let caption = format!("{display} · {}", utc_hms(shown.receipt.at_unix_ms));
+        let key = format!("output-{digest}-{:?}", self.config.preview_colormap);
+        Some((key, source, caption))
+    }
+
+    /// The output image matches the frame on the SLM (or nothing is shown).
+    pub fn output_preview_ready(&self) -> bool {
+        match self.output_preview_source() {
+            Some((key, _, _)) => self.output_preview.shown.as_deref() == Some(key.as_str()),
+            None => true,
+        }
+    }
+
     pub fn preview_ready(&self) -> bool {
         match self.current_preview() {
             Some((key, _, _)) => self.preview.shown.as_deref() == Some(key.as_str()),
@@ -136,54 +187,31 @@ impl App {
 
     /// Request a render when the input changed; accept only the result for
     /// the latest request. Independent of the device worker.
-    pub(super) fn process_previews(&mut self, ctx: &egui::Context) {
-        if let Some((key, source, _)) = self.current_preview()
-            && self.preview.requested.as_deref() != Some(key.as_str())
-        {
-            self.preview.requested = Some(key.clone());
-            self.previewer.request(key, source);
-        }
-        for result in self.previewer.try_results() {
-            if self.preview.requested.as_deref() != Some(result.key.as_str()) {
-                continue;
-            }
-            match result.result {
-                Ok(image) => {
-                    let color = egui::ColorImage::from_rgb(
-                        [image.width as usize, image.height as usize],
-                        &image.rgb,
-                    );
-                    let options = egui::TextureOptions {
-                        magnification: egui::TextureFilter::Nearest,
-                        minification: egui::TextureFilter::Linear,
-                        wrap_mode: egui::TextureWrapMode::ClampToEdge,
-                        mipmap_mode: Some(egui::TextureFilter::Linear),
-                    };
-                    match &mut self.preview.texture {
-                        Some(texture) => texture.set(color, options),
-                        None => {
-                            self.preview.texture =
-                                Some(ctx.load_texture("input-pattern", color, options))
-                        }
-                    }
-                    self.preview.info = Some(crate::preview::PreviewImage {
-                        rgb: Vec::new(),
-                        ..image
-                    });
-                    self.preview.shown = Some(result.key);
-                    self.preview.error = None;
-                }
-                Err(e) => {
-                    self.preview.shown = None;
-                    self.preview.error = Some((result.key, e));
-                }
-            }
-        }
+    pub(in crate::app) fn process_previews(&mut self, ctx: &egui::Context) {
+        let colormap = self.config.preview_colormap;
+        let input = self.current_preview();
+        pump_preview(
+            &self.previewer,
+            &mut self.preview,
+            input,
+            colormap,
+            ctx,
+            "input-pattern",
+        );
+        let output = self.output_preview_source();
+        pump_preview(
+            &self.output_previewer,
+            &mut self.output_preview,
+            output,
+            colormap,
+            ctx,
+            "slm-output",
+        );
     }
 
     /// Fit the startup window to the monitor it opened on, once. Explicit
     /// capture sizes are kept exactly.
-    pub(super) fn fit_window_once(&mut self, ctx: &egui::Context) {
+    pub(in crate::app) fn fit_window_once(&mut self, ctx: &egui::Context) {
         if self.window_fit.done || self.capture.is_some() {
             return;
         }
@@ -253,10 +281,37 @@ impl App {
         if view.split_whitespace().any(|w| w == "settings") {
             self.settings_open = true;
         }
+        if view.split_whitespace().any(|w| w == "output") {
+            self.preview_view = PreviewView::Output;
+        }
+
+        // `exulus` (EXULUS-SE1) or `model:<id>`: demo that model on its own
+        // simulated display.
+        let model = view.split_whitespace().find_map(|w| match w {
+            "exulus" => Some(SlmModel::ThorlabsExulusSe1),
+            _ => w
+                .strip_prefix("model:")
+                .and_then(|id| SlmModel::ALL.into_iter().find(|m| m.id() == id)),
+        });
+        if let Some(model) = model {
+            self.config.profile = self.config.profile.switched_to(model);
+            let display = demo_displays()[slm_device::demo::demo_display_for(model)].selection();
+            self.config.output.confirmed_mode = Some(ModeConfirmation::for_profile(
+                &self.config.profile,
+                model.default_video_mode().mode,
+                display.monitor_device_path.clone(),
+                "Demo: simulated confirmation, no hardware".into(),
+                0,
+            ));
+            self.config.output.display = Some(display);
+            self.mode_choice = model.default_video_mode().mode;
+            self.sync_drafts_to_profile(true);
+            self.sweep.end = f64::from(self.config.profile.generation.max_code);
+        }
     }
 
     /// Launch check driven frame by frame (demo only).
-    pub(super) fn capture_step(&mut self, ctx: &egui::Context) {
+    pub(in crate::app) fn capture_step(&mut self, ctx: &egui::Context) {
         let Some(mut capture) = self.capture.take() else {
             return;
         };
@@ -280,8 +335,9 @@ impl App {
                 self.sweep.base = SweepBase::Uniform;
                 self.sweep.target = SweepTarget::UniformCode;
                 self.sweep.start = 0.;
-                self.sweep.end = 1023.;
-                self.sweep.step = 100.;
+                let max_code = self.config.profile.generation.max_code;
+                self.sweep.end = f64::from(max_code);
+                self.sweep.step = if max_code >= 1023 { 100. } else { 25. };
                 self.sweep.include_end = true;
                 self.add_sweep();
                 self.apply_experiment_item(0);
@@ -302,7 +358,7 @@ impl App {
                 capture.frames = 0;
                 capture.stage = 3;
             }
-            3 if capture.frames > 8 && self.preview_ready() => {
+            3 if capture.frames > 8 && self.preview_ready() && self.output_preview_ready() => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
                 capture.stage = 4;
             }

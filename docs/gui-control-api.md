@@ -18,7 +18,7 @@ Everything the API does goes through the GUI and its single device worker:
 the display selected in the GUI, the input mode confirmed in the GUI, the
 same display interlock and the same reset-then-close path as the buttons.
 The API cannot select or remap a display, confirm an input mode, change the
-profile or config, or write the USB wavelength.
+profile or config, or write any USB setting (Santec wavelength, Thorlabs EXULUS).
 
 ## Discovery / 検出
 
@@ -207,6 +207,18 @@ the Patterns list stay available.
 `busy` is true while any operation is in flight. `native.operation` names the
 job still waiting for the worker. `native.reset_code` and
 `native.reset_meaning` state the reset frame.
+
+Since v1.1.0, `native.model`, `native.model_label` (for a Custom SLM,
+`Custom (<name>)`), `native.exulus_usb` (the last verified Thorlabs EXULUS USB
+readback, or `null`), `native.last_output_check_unix_ms` (the last 2 s check
+that the frame is still on the display) and `native.settings_pending` (Device
+Settings shows unconfirmed edits) are also reported. `control.config` adds
+`profile.custom`, `profile.exulus_usb` and `profile.device_phase_raw`.
+`control.connect` is refused with `safety` while Device Settings has
+unconfirmed edits. The model, the profile and every USB setting (Santec
+wavelength, EXULUS phase stroke, flip and test pattern) stay GUI-only;
+`control.describe` states this as `model_and_profile: "gui_only"` and
+`usb_writes: false`.
 
 `control.config` omits the config file path, the monitor device path, the
 input-mode confirmation note and the free-text calibration note (listed in

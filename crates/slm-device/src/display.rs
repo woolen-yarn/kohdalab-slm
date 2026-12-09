@@ -4,7 +4,7 @@
 //! renumbering) plus the GDI name it had when chosen. Any doubt stops output
 //! and asks the user to reselect; nothing is retargeted automatically.
 
-use crate::encoding::InputMode;
+use crate::encoding::{InputMode, VideoModeSpec};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +63,10 @@ pub struct DisplayInfo {
     pub rotated: bool,
     /// HDR / advanced color; `None` when Windows did not report it.
     pub advanced_color: Option<bool>,
+    #[serde(default)]
+    pub rgb_output: Option<bool>,
+    #[serde(default)]
+    pub bits_per_channel: Option<u32>,
     /// Shown in the GUI; demo displays are never physical outputs.
     #[serde(default)]
     pub simulated: bool,
@@ -144,15 +148,18 @@ impl DisplaySelection {
 pub struct OutputRequirements {
     pub width: u32,
     pub height: u32,
-    /// Confirmed input mode; `None` blocks output.
-    pub mode: Option<InputMode>,
+    /// The model's spec for the confirmed input mode; `None` blocks output.
+    pub video: Option<VideoModeSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum BlockReason {
     NoSelection,
     ModeNotConfirmed,
-    UnsupportedMode(InputMode),
+    UnsupportedMode {
+        mode: InputMode,
+        reason: &'static str,
+    },
     RemoteSession,
     NotFound,
     Ambiguous(usize),
@@ -179,6 +186,9 @@ pub enum BlockReason {
     },
     BitDepth(Option<u32>),
     AdvancedColor,
+    NonRgbOutput,
+    OutputBitDepth(u32),
+    UnknownDisplayProperty(&'static str),
 }
 
 impl std::fmt::Display for BlockReason {
@@ -190,16 +200,9 @@ impl std::fmt::Display for BlockReason {
             ),
             BlockReason::ModeNotConfirmed => write!(
                 f,
-                "SLM input mode is not confirmed. Check the mode on the device (60 Hz, Table 6), then confirm it in Device."
+                "SLM input mode is not confirmed for this model. Check the input and device settings, then confirm it in Device."
             ),
-            BlockReason::UnsupportedMode(mode) => {
-                write!(
-                    f,
-                    "{}",
-                    mode.unsupported_reason()
-                        .unwrap_or("Unsupported input mode.")
-                )
-            }
+            BlockReason::UnsupportedMode { reason, .. } => write!(f, "{reason}"),
             BlockReason::RemoteSession => write!(
                 f,
                 "Remote Desktop session: the physical display is not visible. Reconnect from the physical console."
@@ -266,6 +269,20 @@ impl std::fmt::Display for BlockReason {
                 ),
                 None => write!(f, "Windows did not report the desktop color depth."),
             },
+            BlockReason::NonRgbOutput => write!(
+                f,
+                "The display output is not RGB. Select 8-bit RGB in the graphics settings."
+            ),
+            BlockReason::OutputBitDepth(bits) => write!(
+                f,
+                "The display output is {bits} bits per channel; select 8-bit RGB in the graphics settings."
+            ),
+            BlockReason::UnknownDisplayProperty(property) => {
+                write!(
+                    f,
+                    "Windows did not report {property}; exact SLM output cannot be verified."
+                )
+            }
             BlockReason::AdvancedColor => write!(
                 f,
                 "HDR / advanced color is on for this display; pixel values would be remapped. Turn HDR off."
@@ -293,10 +310,16 @@ pub fn check_output(
     if remote_session {
         reasons.push(BlockReason::RemoteSession);
     }
-    match requirements.mode {
+    match &requirements.video {
         None => reasons.push(BlockReason::ModeNotConfirmed),
-        Some(mode) if !mode.supported() => reasons.push(BlockReason::UnsupportedMode(mode)),
-        Some(_) => {}
+        Some(video) => {
+            if let Some(reason) = video.unsupported_reason {
+                reasons.push(BlockReason::UnsupportedMode {
+                    mode: video.mode,
+                    reason,
+                });
+            }
+        }
     }
     let Some(selection) = selection else {
         reasons.push(BlockReason::NoSelection);
@@ -354,8 +377,8 @@ pub fn check_output(
     if display.rotated {
         reasons.push(BlockReason::Rotated);
     }
-    if let Some(mode) = requirements.mode {
-        let expected = mode.video_refresh_hz();
+    if let Some(video) = requirements.video.as_ref().filter(|v| v.supported()) {
+        let expected = video.refresh_hz;
         match display.refresh_hz {
             Some(hz) if (hz - expected).abs() < 0.5 => {}
             found => reasons.push(BlockReason::Refresh { expected, found }),
@@ -367,6 +390,33 @@ pub fn check_output(
     if display.advanced_color == Some(true) {
         reasons.push(BlockReason::AdvancedColor);
     }
+    if display.rgb_output == Some(false) {
+        reasons.push(BlockReason::NonRgbOutput);
+    }
+    if let Some(bits) = display.bits_per_channel
+        && bits != 8
+    {
+        reasons.push(BlockReason::OutputBitDepth(bits));
+    }
+    if !display.simulated {
+        for (known, property) in [
+            (display.monitor_rect.is_some(), "the monitor bounds"),
+            (display.rgb_output.is_some(), "the output color format"),
+            (display.bits_per_channel.is_some(), "the output color depth"),
+            (
+                display.signal_active.is_some(),
+                "the active video resolution",
+            ),
+            (
+                display.advanced_color.is_some(),
+                "the HDR / advanced color state",
+            ),
+        ] {
+            if !known {
+                reasons.push(BlockReason::UnknownDisplayProperty(property));
+            }
+        }
+    }
     if reasons.is_empty() {
         Ok(display.clone())
     } else {
@@ -377,6 +427,7 @@ pub fn check_output(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::profile::SlmModel;
 
     pub fn slm(gdi: &str, x: i32) -> DisplayInfo {
         DisplayInfo {
@@ -405,6 +456,8 @@ pub(crate) mod tests {
             clone_count: 1,
             rotated: false,
             advanced_color: Some(false),
+            rgb_output: Some(true),
+            bits_per_channel: Some(8),
             simulated: false,
         }
     }
@@ -413,8 +466,23 @@ pub(crate) mod tests {
         OutputRequirements {
             width: 1920,
             height: 1200,
-            mode: Some(InputMode::Hz60),
+            video: SlmModel::SantecSlm200.video_mode(InputMode::Hz60).copied(),
         }
+    }
+
+    #[test]
+    fn real_output_requires_reported_properties_and_eight_bit_rgb() {
+        let mut display = slm(r"\.\DISPLAY2", 1920);
+        let selection = display.selection();
+        display.signal_active = None;
+        display.rgb_output = Some(false);
+        display.bits_per_channel = Some(10);
+        let reasons = check_output(Some(&selection), &[display], &req(), false).unwrap_err();
+        assert!(reasons.contains(&BlockReason::UnknownDisplayProperty(
+            "the active video resolution"
+        )));
+        assert!(reasons.contains(&BlockReason::NonRgbOutput));
+        assert!(reasons.contains(&BlockReason::OutputBitDepth(10)));
     }
 
     #[test]
@@ -486,7 +554,7 @@ pub(crate) mod tests {
         let r = check_output(Some(&sel), std::slice::from_ref(&d), &req(), true).unwrap_err();
         assert_eq!(r, vec![BlockReason::RemoteSession]);
         let unconfirmed = OutputRequirements {
-            mode: None,
+            video: None,
             ..req()
         };
         assert_eq!(
@@ -494,16 +562,51 @@ pub(crate) mod tests {
             vec![BlockReason::ModeNotConfirmed]
         );
         let hz120 = OutputRequirements {
-            mode: Some(InputMode::Hz120),
+            video: SlmModel::SantecSlm200.video_mode(InputMode::Hz120).copied(),
             ..req()
         };
-        assert_eq!(
-            check_output(Some(&sel), std::slice::from_ref(&d), &hz120, false).unwrap_err(),
-            vec![BlockReason::UnsupportedMode(InputMode::Hz120)]
-        );
+        let reasons =
+            check_output(Some(&sel), std::slice::from_ref(&d), &hz120, false).unwrap_err();
+        assert!(matches!(
+            reasons.as_slice(),
+            [BlockReason::UnsupportedMode {
+                mode: InputMode::Hz120,
+                ..
+            }]
+        ));
         assert_eq!(
             check_output(None, &[d], &req(), false).unwrap_err(),
             vec![BlockReason::NoSelection]
+        );
+    }
+
+    #[test]
+    fn refresh_follows_the_model_video_mode() {
+        let k4 = SlmModel::ThorlabsExulus4k1;
+        let mut d = slm(r"\\.\DISPLAY2", 2560);
+        d.desktop.width = 3840;
+        d.desktop.height = 2160;
+        d.monitor_rect = Some(d.desktop);
+        d.signal_active = Some((3840, 2160));
+        let sel = d.selection();
+        let req = OutputRequirements {
+            width: 3840,
+            height: 2160,
+            video: Some(*k4.default_video_mode()),
+        };
+        let at = |hz: f64| {
+            let mut display = d.clone();
+            display.refresh_hz = Some(hz);
+            check_output(Some(&sel), &[display], &req, false)
+        };
+        assert!(at(30.).is_ok());
+        assert!(at(29.97).is_ok());
+        assert_eq!(
+            at(60.).unwrap_err(),
+            vec![BlockReason::Refresh {
+                expected: 30.,
+                found: Some(60.)
+            }]
         );
     }
 }

@@ -2,3 +2,10 @@
 *.swp
 .DS_Store
 /generated_images/
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+# Thorlabs vendor installers/SDKs (redistribution terms of their own; never commit)
+/Thorlabs-EXULUS_V1.0.1_Setup/
+/exulus-hd1-4k1-1.0.12/

@@ -37,10 +37,11 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DEVMODEW, DIB_RGB_COLORS, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS, EndPaint,
-    EnumDisplayMonitors, EnumDisplaySettingsW, GdiFlush, GetDC, GetMonitorInfoW, HDC, HMONITOR,
-    InvalidateRect, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
-    PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject, SetDIBitsToDevice, UpdateWindow,
+    DEVMODEW, DIB_RGB_COLORS, DISPLAYCONFIG_COLOR_ENCODING_RGB, DeleteDC, DeleteObject,
+    ENUM_CURRENT_SETTINGS, EndPaint, EnumDisplayMonitors, EnumDisplaySettingsW, GdiFlush, GetDC,
+    GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONULL,
+    MONITORINFO, MONITORINFOEXW, MonitorFromWindow, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject,
+    SetDIBitsToDevice, UpdateWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{
@@ -56,7 +57,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use windows_sys::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{WM_POWERBROADCAST, WM_WTSSESSION_CHANGE};
+
+use windows_sys::Win32::System::Power::{
+    POWERBROADCAST_SETTING, RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
+};
+use windows_sys::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
+
 const WM_APP_SHOW: u32 = WM_APP + 1;
+/// Re-verify the shown frame (geometry + desktop readback) without drawing.
+const WM_APP_CHECK: u32 = WM_APP + 3;
 const WM_APP_CLOSE: u32 = WM_APP + 2;
 
 fn wide(text: &str) -> Vec<u16> {
@@ -226,14 +239,14 @@ pub fn list_displays() -> Result<Vec<DisplayInfo>, String> {
                 ),
                 ..Default::default()
             };
-            // SAFETY: as above.
-            let advanced_color = if unsafe { DisplayConfigGetDeviceInfo(&mut color.header) } == 0 {
-                // SAFETY: the call succeeded, so the flags union is initialized;
-                // bit 1 is advancedColorEnabled.
-                Some(unsafe { color.Anonymous.value } & 0x2 != 0)
-            } else {
-                None
-            };
+            // SAFETY: as above. Bit 1 of the flags union is advancedColorEnabled.
+            let color_reported = unsafe { DisplayConfigGetDeviceInfo(&mut color.header) } == 0;
+            let advanced_color =
+                // SAFETY: reading the flags union as its plain u32 view.
+                color_reported.then_some(unsafe { color.Anonymous.value } & 0x2 != 0);
+            let rgb_output =
+                color_reported.then_some(color.colorEncoding == DISPLAYCONFIG_COLOR_ENCODING_RGB);
+            let bits_per_channel = color_reported.then_some(color.bitsPerColorChannel);
 
             // SAFETY: without QDC_VIRTUAL_MODE_AWARE the union holds modeInfoIdx.
             let source_index = unsafe { source.Anonymous.modeInfoIdx } as usize;
@@ -323,6 +336,8 @@ pub fn list_displays() -> Result<Vec<DisplayInfo>, String> {
                 clone_count,
                 rotated: target.rotation != DISPLAYCONFIG_ROTATION_IDENTITY,
                 advanced_color,
+                rgb_output,
+                bits_per_channel,
                 simulated: false,
                 gdi_name,
             });
@@ -345,6 +360,69 @@ struct Shared {
 
 thread_local! {
     static WINDOW_SHARED: RefCell<Option<Arc<Shared>>> = const { RefCell::new(None) };
+    /// The readback DIB, kept for the window's lifetime so the 2 s output
+    /// check does not allocate a full frame (33 MB on EXULUS-4K1) each time.
+    static READBACK: RefCell<Option<ReadbackBuffer>> = const { RefCell::new(None) };
+}
+
+/// A memory DC with a top-down 32-bit DIB section selected into it. Owned by
+/// the window thread; released on drop (`WM_DESTROY` or a size change).
+struct ReadbackBuffer {
+    memory: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut core::ffi::c_void,
+    width: u32,
+    height: u32,
+}
+
+impl ReadbackBuffer {
+    fn new(screen: HDC, width: u32, height: u32) -> Result<Self, String> {
+        let info = bitmap_info(width, height);
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: creates a DC and a DIB section; both are released on drop
+        // or right here on failure.
+        unsafe {
+            let memory = CreateCompatibleDC(screen);
+            let bitmap = CreateDIBSection(
+                screen,
+                &info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
+            if memory.is_null() || bitmap.is_null() || bits.is_null() {
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
+                if !memory.is_null() {
+                    DeleteDC(memory);
+                }
+                return Err("Could not allocate the readback buffer".into());
+            }
+            let old = SelectObject(memory, bitmap);
+            Ok(Self {
+                memory,
+                bitmap,
+                old,
+                bits,
+                width,
+                height,
+            })
+        }
+    }
+}
+
+impl Drop for ReadbackBuffer {
+    fn drop(&mut self) {
+        // SAFETY: handles created in `new` on this thread, released once.
+        unsafe {
+            SelectObject(self.memory, self.old);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.memory);
+        }
+    }
 }
 
 fn invalidate(hwnd: HWND, shared: &Shared, reason: &str) {
@@ -468,35 +546,33 @@ fn verify(hwnd: HWND, shared: &Shared) -> Result<(), String> {
     readback(shared)
 }
 
-/// Read the composed desktop area back and compare RGB with the frame.
+/// Read the composed desktop area back and compare RGB with the frame. The
+/// DIB is reused across checks while the raster size is unchanged.
 fn readback(shared: &Shared) -> Result<(), String> {
     // SAFETY: waits for the next composition pass; failure is tolerated.
     unsafe { DwmFlush() };
     let (w, h) = (shared.width as i32, shared.height as i32);
-    // SAFETY: standard screen capture into a DIB section; every handle created
-    // here is released below.
-    unsafe {
-        let screen = GetDC(std::ptr::null_mut());
-        if screen.is_null() {
-            return Err("GetDC(screen) failed".into());
+    // SAFETY: screen DC for the capture; released below.
+    let screen = unsafe { GetDC(std::ptr::null_mut()) };
+    if screen.is_null() {
+        return Err("GetDC(screen) failed".into());
+    }
+    let result = READBACK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot
+            .as_ref()
+            .is_none_or(|b| (b.width, b.height) != (shared.width, shared.height))
+        {
+            // Release the old buffer before allocating a new one.
+            *slot = None;
+            *slot = Some(ReadbackBuffer::new(screen, shared.width, shared.height)?);
         }
-        let memory = CreateCompatibleDC(screen);
-        let info = bitmap_info(shared.width, shared.height);
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(
-            screen,
-            &info,
-            DIB_RGB_COLORS,
-            &mut bits,
-            std::ptr::null_mut(),
-            0,
-        );
-        let result = if memory.is_null() || bitmap.is_null() || bits.is_null() {
-            Err("Could not allocate the readback buffer".to_string())
-        } else {
-            let old = SelectObject(memory, bitmap);
+        let buffer = slot.as_ref().expect("buffer allocated above");
+        // SAFETY: the buffer's DIB is selected into its memory DC and holds
+        // width*height*4 bytes; the screen DC is valid until released below.
+        let ok = unsafe {
             let ok = BitBlt(
-                memory,
+                buffer.memory,
                 0,
                 0,
                 w,
@@ -507,46 +583,45 @@ fn readback(shared: &Shared) -> Result<(), String> {
                 SRCCOPY,
             ) != 0;
             GdiFlush();
-            let result = if ok {
-                let captured = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
-                let expected = shared.pixels.lock().unwrap_or_else(|p| p.into_inner());
-                let mut first = None;
-                let mut count = 0usize;
-                for (i, (a, b)) in captured
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(expected.as_chunks::<4>().0.iter())
-                    .enumerate()
-                {
-                    if a[..3] != b[..3] {
-                        count += 1;
-                        first.get_or_insert(i);
-                    }
-                }
-                match first {
-                    None => Ok(()),
-                    Some(i) => Err(format!(
-                        "Desktop readback differs at {count} pixels (first at x={}, y={}); another window, the cursor or color processing may be on the SLM display",
-                        i % shared.width as usize,
-                        i / shared.width as usize
-                    )),
-                }
-            } else {
-                Err("BitBlt readback failed".into())
-            };
-            SelectObject(memory, old);
-            result
+            ok
         };
-        if !bitmap.is_null() {
-            DeleteObject(bitmap);
+        if !ok {
+            return Err("BitBlt readback failed".to_string());
         }
-        if !memory.is_null() {
-            DeleteDC(memory);
+        // SAFETY: as above; GdiFlush has completed the blit into the DIB.
+        let captured =
+            unsafe { std::slice::from_raw_parts(buffer.bits as *const u8, (w * h * 4) as usize) };
+        let expected = shared.pixels.lock().unwrap_or_else(|p| p.into_inner());
+        let mut first = None;
+        let mut count = 0usize;
+        // Compare whole BGRX pixels as u32 with the X byte masked off
+        // (8.3 Mpx per frame on EXULUS-4K1).
+        const RGB: u32 = 0x00FF_FFFF;
+        let word = |px: &[u8; 4]| u32::from_le_bytes(*px) & RGB;
+        for (i, (a, b)) in captured
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.as_chunks::<4>().0)
+            .enumerate()
+        {
+            if word(a) != word(b) {
+                count += 1;
+                first.get_or_insert(i);
+            }
         }
-        ReleaseDC(std::ptr::null_mut(), screen);
-        result
-    }
+        match first {
+            None => Ok(()),
+            Some(i) => Err(format!(
+                "Desktop readback differs at {count} pixels (first at x={}, y={}); another window, the cursor or color processing may be on the SLM display",
+                i % shared.width as usize,
+                i / shared.width as usize
+            )),
+        }
+    });
+    // SAFETY: paired with GetDC above.
+    unsafe { ReleaseDC(std::ptr::null_mut(), screen) };
+    result
 }
 
 unsafe extern "system" fn window_proc(
@@ -573,6 +648,45 @@ unsafe extern "system" fn window_proc(
             1
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_WTSSESSION_CHANGE => {
+            invalidate(
+                hwnd,
+                &shared,
+                "Windows session changed (lock/unlock or remote session). Reconnect explicitly.",
+            );
+            0
+        }
+        WM_POWERBROADCAST => {
+            if wparam == 0x8013 && lparam != 0 {
+                // SAFETY: Windows supplies POWERBROADCAST_SETTING for this message.
+                let setting = unsafe { &*(lparam as *const POWERBROADCAST_SETTING) };
+                if setting.PowerSetting.data1 == GUID_CONSOLE_DISPLAY_STATE.data1
+                    && setting.PowerSetting.data2 == GUID_CONSOLE_DISPLAY_STATE.data2
+                    && setting.PowerSetting.data3 == GUID_CONSOLE_DISPLAY_STATE.data3
+                    && setting.PowerSetting.data4 == GUID_CONSOLE_DISPLAY_STATE.data4
+                    && setting.DataLength >= 4
+                {
+                    let state =
+                        unsafe { std::ptr::read_unaligned(setting.Data.as_ptr().cast::<u32>()) };
+                    if state != 1 {
+                        invalidate(
+                            hwnd,
+                            &shared,
+                            "Windows display turned off or dimmed. Reconnect explicitly.",
+                        );
+                    }
+                }
+            }
+            // Suspend and all resume events invalidate output; never auto-resume.
+            if matches!(wparam, 4 | 6 | 7 | 18) {
+                invalidate(
+                    hwnd,
+                    &shared,
+                    "Windows suspend/resume interrupted output. Reconnect explicitly.",
+                );
+            }
+            1
+        }
         WM_DISPLAYCHANGE => {
             invalidate(hwnd, &shared, "Windows display mode or layout changed.");
             0
@@ -632,6 +746,20 @@ unsafe extern "system" fn window_proc(
             *shared.last_error.lock().unwrap_or_else(|p| p.into_inner()) = result.err();
             ok as LRESULT
         }
+        WM_APP_CHECK => {
+            if shared
+                .invalidation
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some()
+            {
+                return 0;
+            }
+            let result = verify(hwnd, &shared);
+            let ok = result.is_ok();
+            *shared.last_error.lock().unwrap_or_else(|p| p.into_inner()) = result.err();
+            ok as LRESULT
+        }
         WM_CLOSE => {
             if shared.closing.load(Ordering::Acquire) {
                 // SAFETY: our window.
@@ -649,6 +777,10 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_DESTROY => {
+            unsafe { WTSUnRegisterSessionNotification(hwnd) };
+            // Free the readback DIB with the window.
+            READBACK.with(|slot| *slot.borrow_mut() = None);
+
             // SAFETY: ends this thread's message loop.
             unsafe { PostQuitMessage(0) };
             0
@@ -743,6 +875,24 @@ impl OutputWindow {
                     let _ = tx.send(Err("CreateWindowExW failed".into()));
                     return;
                 }
+                // SAFETY: registered on the owning thread; fail closed if registration fails.
+                if unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } == 0 {
+                    unsafe { DestroyWindow(hwnd) };
+                    let _ = tx.send(Err(
+                        "Cannot register Windows session safety notifications".into()
+                    ));
+                    return;
+                }
+                let power_notification = unsafe {
+                    RegisterPowerSettingNotification(hwnd, &GUID_CONSOLE_DISPLAY_STATE, 0)
+                };
+                if power_notification == 0 {
+                    unsafe { DestroyWindow(hwnd) };
+                    let _ = tx.send(Err(
+                        "Cannot register display power safety notifications".into()
+                    ));
+                    return;
+                }
                 let _ = tx.send(Ok(hwnd as usize));
                 let mut msg = MSG::default();
                 // SAFETY: standard message loop for this thread's window.
@@ -752,6 +902,7 @@ impl OutputWindow {
                         DispatchMessageW(&msg);
                     }
                 }
+                unsafe { UnregisterPowerSettingNotification(power_notification) };
                 WINDOW_SHARED.with(|s| *s.borrow_mut() = None);
             })
             .map_err(|e| format!("Start output window thread: {e}"))?;
@@ -792,6 +943,18 @@ impl OutputWindow {
         // SAFETY: synchronous cross-thread message to our window; the window
         // thread paints and verifies before returning.
         let ok = unsafe { SendMessageW(self.hwnd as HWND, WM_APP_SHOW, 0, 0) } != 0;
+        self.result(ok, "Output window did not confirm the draw")
+    }
+
+    /// Verify, without drawing, that the SLM display still shows the frame.
+    fn recheck(&self) -> Result<(), String> {
+        // SAFETY: synchronous cross-thread message to our window; the window
+        // thread verifies before returning.
+        let ok = unsafe { SendMessageW(self.hwnd as HWND, WM_APP_CHECK, 0, 0) } != 0;
+        self.result(ok, "Output window did not confirm the check")
+    }
+
+    fn result(&self, ok: bool, fallback: &str) -> Result<(), String> {
         if ok {
             Ok(())
         } else {
@@ -807,9 +970,7 @@ impl OutputWindow {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
-            Err(invalid
-                .or(error)
-                .unwrap_or_else(|| "Output window did not confirm the draw".into()))
+            Err(invalid.or(error).unwrap_or_else(|| fallback.into()))
         }
     }
 
@@ -863,6 +1024,12 @@ impl OutputBackend for WindowsBackend {
     fn show(&mut self, bgrx: &[u8]) -> Result<Verification, String> {
         let window = self.window.as_ref().ok_or("Output window is not open")?;
         window.show(bgrx).map(|()| Verification::DesktopReadback)
+    }
+    fn recheck(&mut self) -> Result<(), String> {
+        self.window
+            .as_ref()
+            .ok_or("Output window is not open")?
+            .recheck()
     }
     fn close(&mut self) -> Result<(), String> {
         self.window = None; // Drop hides and destroys the window.

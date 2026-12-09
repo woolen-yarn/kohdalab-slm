@@ -1,16 +1,7 @@
 //! Experiment workflow: list selection and editing, the form specs, adding
 //! patterns and sweeps, and experiment files (import, save, open, export).
 
-use super::{App, Level, SweepBase};
-use eframe::egui;
-use slm_core::PatternSpec;
-use slm_core::experiment::{ExperimentDoc, ExperimentItem, SweepOrigin, new_id};
-use slm_core::heatmap::HeatmapKind;
-use slm_core::sweep::SweepSpec;
-use slm_core::units::format_number;
-use slm_device::worker::DeviceState;
-use std::collections::BTreeSet;
-use std::path::Path;
+use super::*;
 
 impl App {
     /// Index of the experiment item the worker reports as shown.
@@ -26,7 +17,7 @@ impl App {
             .position(|i| &i.id == id)
     }
 
-    pub(super) fn adjacent_row(&self, forward: bool) -> Option<usize> {
+    pub(in crate::app) fn adjacent_row(&self, forward: bool) -> Option<usize> {
         let len = self.experiment.experiment.items.len();
         let index = match (self.selected.or_else(|| self.showing_index()), forward) {
             (Some(i), true) => i.checked_add(1)?,
@@ -37,7 +28,7 @@ impl App {
         (index < len).then_some(index)
     }
 
-    pub(super) fn set_selection(&mut self, index: Option<usize>) {
+    pub(in crate::app) fn set_selection(&mut self, index: Option<usize>) {
         self.queued_row = None;
         self.selected = index;
         self.selection_anchor = index;
@@ -45,7 +36,7 @@ impl App {
         self.selected_rows.extend(index);
     }
 
-    pub(super) fn select_row(&mut self, index: usize, modifiers: egui::Modifiers) {
+    pub(in crate::app) fn select_row(&mut self, index: usize, modifiers: egui::Modifiers) {
         self.queued_row = None;
         if modifiers.shift {
             let anchor = *self.selection_anchor.get_or_insert(index);
@@ -78,7 +69,7 @@ impl App {
         self.sweep_preview_row = self.selected.is_some();
     }
 
-    pub(super) fn move_rows(&mut self, dragged_id: &str, gap: usize) {
+    pub(in crate::app) fn move_rows(&mut self, dragged_id: &str, gap: usize) {
         self.queued_row = None;
         let items = &mut self.experiment.experiment.items;
         let Some(source) = items.iter().position(|item| item.id == dragged_id) else {
@@ -113,7 +104,51 @@ impl App {
         self.experiment.dirty = true;
     }
 
-    pub(super) fn remove_rows(&mut self, all: bool) {
+    pub fn undo_remove(&mut self) {
+        let Some((id, removed)) = self.undo_removed.take() else {
+            return;
+        };
+        if id != self.experiment.experiment.id {
+            return;
+        }
+        let mut first = None;
+        for (index, item, asset) in removed {
+            if self
+                .experiment
+                .experiment
+                .items
+                .iter()
+                .any(|i| i.id == item.id)
+            {
+                continue;
+            }
+            if let Some(path) = asset {
+                self.experiment.pending_assets.insert(item.id.clone(), path);
+            }
+            let index = index.min(self.experiment.experiment.items.len());
+            self.experiment.experiment.items.insert(index, item);
+            first.get_or_insert(index);
+        }
+        self.experiment.dirty = true;
+        self.set_selection(first);
+        self.reveal_row = first;
+        self.queued_row = None;
+        self.push_log(Level::Info, "Restored removed rows. Nothing was sent.");
+    }
+
+    pub(in crate::app) fn remove_rows(&mut self, all: bool) {
+        let removed = self
+            .experiment
+            .experiment
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| all || self.selected_rows.contains(i))
+            .map(|(i, item)| (i, item.clone(), self.experiment.asset_path(item)))
+            .collect::<Vec<_>>();
+        if !removed.is_empty() {
+            self.undo_removed = Some((self.experiment.experiment.id.clone(), removed));
+        }
         let items = &mut self.experiment.experiment.items;
         let count = items.len();
         let first = self.selected_rows.first().copied();
@@ -148,8 +183,9 @@ impl App {
             self.push_log(Level::Warn, format!("Not added: {e}"));
             return;
         }
-        self.experiment
-            .push(ExperimentItem::generated(label, spec, profile));
+        let mut item = ExperimentItem::generated(label, spec, profile);
+        item.model = Some(self.config.profile.model.id().into());
+        self.experiment.push(item);
         let index = self.experiment.experiment.items.len() - 1;
         self.set_selection(Some(index));
         self.reveal_row = Some(index);
@@ -161,12 +197,14 @@ impl App {
             code: self.uniform_code,
         }
     }
+
     pub fn single_spec(&self) -> PatternSpec {
         PatternSpec::SingleWave {
             wave: self.single.wave,
             geometry: self.single.geometry,
         }
     }
+
     pub fn multi_spec(&self) -> PatternSpec {
         PatternSpec::MultiWave {
             components: self.multi.components.clone(),
@@ -175,6 +213,7 @@ impl App {
             reverse_band_order: self.multi.reverse_band_order,
         }
     }
+
     pub fn sweep_spec(&self) -> SweepSpec {
         SweepSpec {
             base: match self.sweep.base {
@@ -222,6 +261,7 @@ impl App {
                 s,
                 profile,
             );
+            item.model = Some(self.config.profile.model.id().into());
             item.sweep = Some(SweepOrigin {
                 sweep_id: sweep_id.clone(),
                 index,
@@ -233,6 +273,8 @@ impl App {
             });
             self.experiment.push(item);
         }
+        self.set_selection(Some(first_added));
+        self.queued_row = None;
         self.reveal_row = Some(first_added);
         self.push_log(
             Level::Info,
@@ -241,12 +283,15 @@ impl App {
     }
 
     pub fn import_csv(&mut self, path: &Path) {
+        self.remember_directory("Import CSV", path);
         match self
             .experiment
             .import_csv(path, self.config.profile.generation)
         {
             Ok(_) => {
                 let index = self.experiment.experiment.items.len() - 1;
+                self.experiment.experiment.items[index].model =
+                    Some(self.config.profile.model.id().into());
                 self.set_selection(Some(index));
                 self.reveal_row = Some(index);
                 self.push_log(
@@ -261,15 +306,24 @@ impl App {
         }
     }
 
-    pub fn save_experiment(&mut self, path: &Path) {
+    pub fn save_experiment(&mut self, path: &Path) -> bool {
+        self.remember_directory("Save list", path);
         match self.experiment.save(path) {
-            Ok(()) => self.push_log(Level::Info, format!("Experiment saved: {}", path.display())),
-            Err(e) => self.push_log(Level::Error, format!("Experiment not saved: {e}")),
+            Ok(()) => {
+                self.push_log(Level::Info, format!("Experiment saved: {}", path.display()));
+                true
+            }
+            Err(e) => {
+                self.push_log(Level::Error, format!("Experiment not saved: {e}"));
+                false
+            }
         }
     }
 
     /// Loading never changes the output display and never sends a pattern.
     pub fn open_experiment(&mut self, path: &Path) {
+        self.remember_directory("Open list", path);
+        self.undo_removed = None;
         match ExperimentDoc::load(path) {
             Ok(doc) => {
                 self.push_log(
@@ -289,16 +343,86 @@ impl App {
     }
 
     pub fn export_experiment(&mut self, dir: &Path) {
-        let kinds: Vec<HeatmapKind> = HeatmapKind::ALL
+        if self.export_job.is_some() {
+            return;
+        }
+        let kinds: Vec<_> = HeatmapKind::ALL
             .into_iter()
             .filter(|k| self.heatmaps.contains(k))
             .collect();
-        match self.experiment.export(dir, &kinds) {
-            Ok(files) => self.push_log(
-                Level::Info,
-                format!("Exported {} files to {}", files.len(), dir.display()),
-            ),
-            Err(e) => self.push_log(Level::Error, format!("Export failed: {e}")),
+        let doc = self.experiment.clone();
+        let colormap = self.config.preview_colormap;
+        let path = dir.to_owned();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        self.export_progress = Some((0, doc.experiment.items.len()));
+        std::thread::spawn(move || {
+            let result = doc.export_with_progress(&path, &kinds, colormap, |done, total| {
+                if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("Export cancelled; no completed export was published".into());
+                }
+                let _ = sender.send(ExportEvent::Progress(done, total));
+                Ok(())
+            });
+            let _ = sender.send(ExportEvent::Finished(result));
+        });
+        self.export_job = Some(ExportJob {
+            receiver,
+            cancel,
+            cancellable: true,
+        });
+    }
+
+    pub(in crate::app) fn process_export(&mut self) {
+        let mut finished = None;
+        if let Some(job) = &self.export_job {
+            loop {
+                match job.receiver.try_recv() {
+                    Ok(ExportEvent::Progress(done, total)) => {
+                        self.export_progress = Some((done, total))
+                    }
+                    Ok(ExportEvent::Finished(result)) => {
+                        finished = Some(result);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        finished = Some(Err("Export worker stopped unexpectedly".into()));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(result) = finished {
+            let single = self.export_job.as_ref().is_some_and(|j| !j.cancellable);
+            self.export_job = None;
+            self.export_progress = None;
+            match result {
+                Ok(files) if single => self.push_log(
+                    Level::Info,
+                    format!(
+                        "Saved {}",
+                        files
+                            .first()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
+                    ),
+                ),
+                Ok(files) => self.push_log(
+                    Level::Info,
+                    format!(
+                        "Exported {} files to {}",
+                        files.len(),
+                        files
+                            .first()
+                            .and_then(|p| p.parent())
+                            .unwrap_or(Path::new("."))
+                            .display()
+                    ),
+                ),
+                Err(e) => self.push_log(Level::Error, format!("File output failed: {e}")),
+            }
         }
     }
 }

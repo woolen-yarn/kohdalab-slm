@@ -346,7 +346,8 @@ impl App {
     fn gui_device_busy(&self) -> bool {
         self.pending.is_some()
             || self.disconnecting
-            || self.wavelength_busy
+            || self.usb_busy()
+            || self.shut_down
             || matches!(self.device_state, DeviceState::Connecting)
     }
 
@@ -471,6 +472,12 @@ impl App {
                 "No output display is selected in the GUI; the API cannot choose one".into(),
             ));
         };
+        if self.control_snapshot().settings_pending {
+            return Err((
+                "safety",
+                "Device Settings has unconfirmed edits in the GUI; Use Settings or Cancel Settings first".into(),
+            ));
+        }
         if let Some(block) = self.connect_block() {
             return Err((
                 "safety",
