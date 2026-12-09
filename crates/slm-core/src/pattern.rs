@@ -6,7 +6,7 @@
 //! sample reference axis minus the SLM mounting angle. The wave coordinate is
 //! `u = x cos θ + y sin θ` and the band coordinate is `v = -x sin θ + y cos θ`.
 //!
-//! Code conversion is the notebook compatibility mode:
+//! Notebook compatibility uses
 //! `round(phase0 + φ/(2π) · period) mod period`, with NumPy's ties-to-even
 //! rounding and floating-point remainder semantics.
 
@@ -15,7 +15,7 @@ use crate::units::{AngleUnit, AngleValue, Optics, PeriodValue, PhaseValue};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
 
-/// Pixel raster of the SLM panel (landscape for Santec SLM-200).
+/// Pixel raster of the SLM panel (landscape).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Raster {
     pub width: u32,
@@ -30,9 +30,25 @@ impl Raster {
     }
 }
 
-/// Generator-side phase→code calibration (notebook compatibility mode).
+/// How generated phase is converted to digital codes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhaseMapping {
+    /// Old configurations and experiments omit this field.
+    #[default]
+    Notebook,
+    /// Codes `0..=max_code` span 0–2π (Santec SLM-200 manual, Figure 42;
+    /// Thorlabs EXULUS gray levels 0–255). The serde name predates the
+    /// EXULUS models and is kept so existing files keep loading.
+    #[serde(rename = "santec_full_scale")]
+    FullScale2Pi,
+}
+
+/// Generator-side phase→code mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PhaseCalibration {
+    #[serde(default)]
+    pub mapping: PhaseMapping,
     /// Code offset added before wrapping (`phase0`, notebook `phase0=136`).
     pub phase0: f64,
     /// Number of codes per 2π (`period`, notebook `period=888`).
@@ -45,7 +61,7 @@ pub struct PhaseCalibration {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GenerationProfile {
     pub raster: Raster,
-    /// Largest valid device code (Santec SLM-200: 1023, 10 bit).
+    /// Largest valid device code (Santec SLM-200: 1023; Thorlabs EXULUS: 255).
     pub max_code: u16,
     pub optics: Optics,
     pub calibration: PhaseCalibration,
@@ -60,14 +76,16 @@ impl GenerationProfile {
     pub fn validate(&self) -> Result<(), String> {
         self.raster.validate()?;
         self.optics.validate()?;
-        if self.calibration.code_period == 0 {
-            return Err("Code period must be at least 1".into());
-        }
-        if u32::from(self.max_code) + 1 < self.calibration.code_period {
-            return Err(format!(
-                "Code period {} exceeds the device code range 0–{}",
-                self.calibration.code_period, self.max_code
-            ));
+        if self.calibration.mapping == PhaseMapping::Notebook {
+            if self.calibration.code_period == 0 {
+                return Err("Code period must be at least 1".into());
+            }
+            if u32::from(self.max_code) + 1 < self.calibration.code_period {
+                return Err(format!(
+                    "Code period {} exceeds the device code range 0–{}",
+                    self.calibration.code_period, self.max_code
+                ));
+            }
         }
         if !self.calibration.phase0.is_finite() {
             return Err("phase0 must be finite".into());
@@ -183,17 +201,17 @@ impl PatternSpec {
             format!(
                 "{} {} {} ({} px), φ0 {}{}",
                 w.waveform.label(),
-                crate::units::format_number(w.period.value),
+                crate::units::format_display(w.period.value),
                 w.period.unit.suffix(),
                 w.period.display_in(crate::units::PeriodUnit::SlmPx, optics),
-                crate::units::format_number(w.initial_phase.value),
+                crate::units::format_display(w.initial_phase.value),
                 w.initial_phase.unit.suffix(),
             )
         };
         let geometry = |g: &Geometry| {
             format!(
                 "rot {}{}, center ({}, {}) px",
-                crate::units::format_number(g.rotation.value),
+                crate::units::format_display(g.rotation.value),
                 g.rotation.unit.suffix(),
                 g.center_offset_px[0],
                 g.center_offset_px[1]
@@ -278,7 +296,7 @@ impl PatternSpec {
                 let phase = raster_phase(profile, geometry, |x, y| {
                     let u = x * c + y * s;
                     wave.phase(u)
-                });
+                })?;
                 let code = phase_to_code(&phase, profile);
                 Ok(Rendered::Phase { phase, code })
             }
@@ -308,7 +326,7 @@ impl PatternSpec {
                     };
                     let band = np_remainder(np_floor_divide(v, width_px), n) as usize;
                     waves[band.min(waves.len() - 1)].phase(u)
-                });
+                })?;
                 let code = phase_to_code(&phase, profile);
                 Ok(Rendered::Phase { phase, code })
             }
@@ -350,6 +368,9 @@ fn rotation(
         }
         AngleUnit::Radian => geometry.rotation.value - profile.mount_angle_deg.to_radians(),
     };
+    if !radians.is_finite() {
+        return Err("Rotation angle must be finite".into());
+    }
     // Use the same math implementation on every platform. The Windows CRT
     // rounds sin(π/4) one ULP differently from the reference. At a binary stripe
     // boundary that can change the encoded phase by π.
@@ -378,7 +399,11 @@ impl PreparedWave {
             (Some(p), Waveform::Ramp) => np_remainder((u / p) * TAU, TAU),
             // Notebook: where((X_rot // (period_px / 2)) % 2 == 0, 0, π).
             (Some(p), Waveform::Binary) => {
-                if np_remainder(np_floor_divide(u, p / 2.), 2.) == 0. {
+                let parity = np_remainder(np_floor_divide(u, p / 2.), 2.);
+                if !parity.is_finite() {
+                    return f64::NAN;
+                }
+                if parity == 0. {
                     0.
                 } else {
                     std::f64::consts::PI
@@ -397,7 +422,7 @@ fn raster_phase(
     profile: &GenerationProfile,
     geometry: &Geometry,
     phase_at: impl Fn(f64, f64) -> f64,
-) -> PhaseFrame {
+) -> Result<PhaseFrame, String> {
     let Raster { width, height } = profile.raster;
     let x0 = -(i64::from(width) / 2) + i64::from(geometry.center_offset_px[0]);
     let y0 = -(i64::from(height) / 2) + i64::from(geometry.center_offset_px[1]);
@@ -405,28 +430,41 @@ fn raster_phase(
     for j in 0..i64::from(height) {
         let y = (j + y0) as f64;
         for i in 0..i64::from(width) {
-            data.push(phase_at((i + x0) as f64, y));
+            let phase = phase_at((i + x0) as f64, y);
+            if !phase.is_finite() {
+                return Err("Pattern parameters produced a non-finite phase. Check the wave period and phase offset.".into());
+            }
+            data.push(phase);
         }
     }
-    PhaseFrame {
+    Ok(PhaseFrame {
         width,
         height,
         data,
-    }
+    })
 }
 
-/// Notebook `convert_phase_value_to_input_vlotage`.
+/// Convert generated radians to the selected calibration's raw device codes.
 pub fn phase_to_code(phase: &PhaseFrame, profile: &GenerationProfile) -> CodeFrame {
     let period = f64::from(profile.calibration.code_period);
     let phase0 = profile.calibration.phase0;
-    CodeFrame {
-        width: phase.width,
-        height: phase.height,
-        data: phase
+    let max_code = f64::from(profile.max_code);
+    let data = match profile.calibration.mapping {
+        PhaseMapping::Notebook => phase
             .data
             .iter()
             .map(|&p| np_remainder((phase0 + (p / TAU) * period).round_ties_even(), period) as u16)
             .collect(),
+        PhaseMapping::FullScale2Pi => phase
+            .data
+            .iter()
+            .map(|&p| (p.rem_euclid(TAU) / TAU * max_code).round() as u16)
+            .collect(),
+    };
+    CodeFrame {
+        width: phase.width,
+        height: phase.height,
+        data,
     }
 }
 
@@ -472,12 +510,44 @@ mod tests {
                 magnification: 1. / 75.,
             },
             calibration: PhaseCalibration {
+                mapping: Default::default(),
                 phase0: 136.,
                 code_period: 888,
             },
             mount_angle_deg: 0.,
             default_stripe_width_px: 1,
         }
+    }
+
+    #[test]
+    fn extremely_small_period_rejects_non_finite_phase() {
+        for waveform in [Waveform::Ramp, Waveform::Binary] {
+            let pattern = PatternSpec::SingleWave {
+                wave: wave(f64::from_bits(1), waveform),
+                geometry: geometry(0.),
+            };
+            assert!(pattern.render(&profile(4, 2)).is_err());
+        }
+    }
+
+    #[test]
+    fn santec_full_scale_maps_phase_to_ten_bit_codes() {
+        let mut profile = profile(8, 1);
+        profile.calibration.code_period = 0;
+        assert!(profile.validate().is_err());
+        profile.calibration.mapping = PhaseMapping::FullScale2Pi;
+        assert!(profile.validate().is_ok());
+        let phase = PhaseFrame {
+            width: 8,
+            height: 1,
+            data: [0., 0.25, 0.5, 0.75, 0.9999, 1., -0.25, 1.25]
+                .map(|cycle| cycle * TAU)
+                .into(),
+        };
+        assert_eq!(
+            phase_to_code(&phase, &profile).data,
+            [0, 256, 512, 767, 1023, 0, 767, 256]
+        );
     }
 
     fn wave(period_px: f64, waveform: Waveform) -> WaveComponent {

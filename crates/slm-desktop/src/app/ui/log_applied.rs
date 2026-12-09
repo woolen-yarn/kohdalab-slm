@@ -1,18 +1,11 @@
 //! Right rail: the Log above the Field/Value table of the applied condition.
 
-use super::HEADER_FILL;
-use crate::app::{App, ApplyStatus, Level, ui_text};
-use crate::layout::rect;
-use crate::theme::{self, AMBER, BORDER, ERROR, TEXT};
-use eframe::egui::{self, Pos2, Rect, RichText, Vec2};
-use slm_core::PatternSpec;
-use slm_core::units::format_number;
-use slm_device::worker::DeviceState;
+use super::*;
 
 impl App {
     // ----- right rail ----------------------------------------------------
 
-    pub(super) fn log_view(&mut self, ui: &mut egui::Ui, area: Rect) {
+    pub(in crate::app) fn log_view(&mut self, ui: &mut egui::Ui, area: Rect) {
         ui.painter().rect(
             area,
             8.,
@@ -23,8 +16,9 @@ impl App {
         let inner = area.shrink(4.);
         // Status line and log body are separate rectangles; the body is
         // clipped to its own rect so scrolled lines never cover the status.
-        let status_h = if self.demo { 20. } else { 0. };
-        if self.demo {
+        let simulated = self.config.output.backend == BackendKind::Demo;
+        let status_h = if simulated { 20. } else { 0. };
+        if simulated {
             let status = rect(inner.min.x + 2., inner.min.y, inner.width() - 4., status_h);
             ui.painter().with_clip_rect(status).text(
                 Pos2::new(status.min.x, status.center().y),
@@ -74,7 +68,7 @@ impl App {
         );
     }
 
-    fn applied_fields(&self) -> Vec<(&'static str, String)> {
+    pub(in crate::app) fn applied_fields(&self) -> Vec<(&'static str, String)> {
         let dash = || "-".to_string();
         let (state, _) = self.state_caption();
         let mut rows = vec![
@@ -88,12 +82,28 @@ impl App {
                 },
             ),
             ("backend", self.config.output.backend.label().into()),
+            ("model", self.config.profile.display_label()),
+            (
+                "raster",
+                format!(
+                    "{}×{} · 0–{}",
+                    self.config.profile.generation.raster.width,
+                    self.config.profile.generation.raster.height,
+                    self.config.profile.generation.max_code
+                ),
+            ),
             ("output", if state == "----" { dash() } else { state }),
             (
                 "mode",
                 self.config
                     .confirmed_mode()
                     .map_or_else(|| "not confirmed".into(), |m| m.short().into()),
+            ),
+            (
+                "encoding",
+                self.config
+                    .confirmed_video()
+                    .map_or_else(dash, |v| v.encoding.label().into()),
             ),
         ];
         let (record, receipt, error) = match &self.status {
@@ -131,12 +141,12 @@ impl App {
                     let key = |s: &'static str, k: &'static str| if n { k } else { s };
                     let period = format!(
                         "{} {}",
-                        format_number(c.period.value),
+                        format_display(c.period.value),
                         ui_text(c.period.unit.suffix())
                     );
                     let phase = format!(
                         "{} {}",
-                        format_number(c.initial_phase.value),
+                        format_display(c.initial_phase.value),
                         c.initial_phase.unit.suffix()
                     );
                     if i < 4 {
@@ -165,7 +175,7 @@ impl App {
                         "rotation",
                         format!(
                             "{} {}",
-                            format_number(g.rotation.value),
+                            format_display(g.rotation.value),
                             g.rotation.unit.suffix()
                         ),
                     ));
@@ -212,12 +222,25 @@ impl App {
                 slm_device::Verification::DesktopReadback => "desktop readback".into(),
             }),
         ));
+        let utc = |ms: u64| {
+            let s = ms / 1000 % 86_400;
+            format!("{:02}:{:02}:{:02}Z", s / 3600, s % 3600 / 60, s % 60)
+        };
         rows.push((
             "applied_utc",
-            receipt.map_or_else(dash, |r| {
-                let s = r.at_unix_ms / 1000 % 86_400;
-                format!("{:02}:{:02}:{:02}Z", s / 3600, s % 3600 / 60, s % 60)
-            }),
+            receipt.map_or_else(dash, |r| utc(r.at_unix_ms)),
+        ));
+        rows.push((
+            "output_check",
+            match (&self.device_state, self.last_output_check_ms) {
+                (DeviceState::Connected { .. }, Some(ms)) => format!("matched {}", utc(ms)),
+                (DeviceState::Connected { .. }, None) => format!(
+                    "every {} s",
+                    slm_device::worker::OUTPUT_CHECK_INTERVAL.as_secs()
+                ),
+                (DeviceState::Unknown { .. }, _) => "failed".into(),
+                _ => dash(),
+            },
         ));
         if let Some(e) = error {
             rows.push(("error", e));
@@ -226,7 +249,7 @@ impl App {
         rows
     }
 
-    pub(super) fn applied_table(&self, ui: &mut egui::Ui, area: Rect) {
+    pub(in crate::app) fn applied_table(&self, ui: &mut egui::Ui, area: Rect) {
         let inner = area.shrink(2.);
         let first = 104.;
         let header = rect(inner.min.x, inner.min.y, inner.width(), 24.);

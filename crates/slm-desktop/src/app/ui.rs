@@ -3,14 +3,16 @@
 //! experiment list, right Log above a Field/Value table of the applied
 //! condition, `<`/`>` collapse buttons at the column edges.
 //!
-//! Only presentation lives here; actions and worker handling are in `app.rs`
-//! and its `device`, `experiment` and `preview_window` modules. This file
-//! keeps the top-level layout; each area is drawn by a submodule.
+//! Only presentation lives here (split by area into `ui/*`); actions and
+//! worker handling are in `app.rs` and its `device`, `experiment`,
+//! `preview_window` and `control` modules.
 
 use super::*;
-use crate::layout::{Columns, panel_toggle};
-use crate::theme::BORDER;
+use crate::layout::{Columns, Form, Tone, panel_toggle, rect};
+use crate::theme::{BORDER, TEXT};
 use eframe::egui::{Color32, Pos2, Rect, Vec2};
+use slm_core::heatmap::Colormap;
+use slm_core::units::{format_display, snap_significant};
 
 mod device_panel;
 mod experiment_list;
@@ -120,6 +122,160 @@ impl App {
                     );
                 }
             });
+        if let Some((at, level, text)) = &self.notice
+            && at.elapsed() < std::time::Duration::from_secs(7)
+        {
+            egui::Area::new(egui::Id::new("operation-notice"))
+                .anchor(egui::Align2::RIGHT_BOTTOM, [-16., -16.])
+                .interactable(false)
+                .show(&ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_max_width(420.);
+                        ui.colored_label(
+                            match level {
+                                Level::Error => ERROR,
+                                Level::Warn => AMBER,
+                                Level::Info => TEAL,
+                            },
+                            text,
+                        );
+                    });
+                });
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        if !ctx
+            .memory(|m| m.focused())
+            .is_some_and(|id| egui::TextEdit::load_state(&ctx, id).is_some())
+            && !self.settings_open
+            && !self.confirm_close
+            && !self.shut_down
+            && self.pending_config_load.is_none()
+        {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
+                && let Some(path) = self
+                    .experiment
+                    .path
+                    .clone()
+                    .or_else(|| self.pick_save_path())
+            {
+                self.save_experiment(&path);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter))
+                && self.apply_block().is_none()
+                && let Some(index) = self.selected
+            {
+                self.apply_experiment_item(index);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+                self.undo_remove();
+            }
+        }
+        self.unsaved_dialogs(&ctx);
+    }
+
+    fn unsaved_dialogs(&mut self, ctx: &egui::Context) {
+        if self.shut_down && !self.shutdown_done {
+            let mut force = false;
+            egui::Modal::new(egui::Id::new("shutdown-progress")).show(ctx, |ui| {
+                ui.heading("Closing output session");
+                if let Some(error) = &self.shutdown_error {
+                    ui.colored_label(ERROR, error);
+                    ui.label("Check the SLM before continuing an experiment. Closing this app does not prove the optical state.");
+                    force = ui.button("Close Anyway").clicked();
+                } else { ui.label("Resetting output before close…"); ui.spinner(); }
+            });
+            if force {
+                self.journal_event(
+                    "shutdown_forced",
+                    serde_json::json!({"error":self.shutdown_error}),
+                );
+                self.shutdown_done = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        } else if self.confirm_close {
+            let response = egui::Modal::new(egui::Id::new("unsaved-close")).show(ctx, |ui| {
+                ui.heading("Save changes before closing?");
+                if self.experiment.dirty {
+                    ui.label("The pattern list has unsaved changes.");
+                }
+                if !self.demo && self.config_dirty {
+                    ui.label("The configuration has unsaved changes.");
+                }
+                if let Some(last) = self
+                    .log
+                    .back()
+                    .filter(|line| matches!(line.level, Level::Error))
+                {
+                    ui.colored_label(ERROR, &last.text);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        return 1;
+                    }
+                    if ui.button("Discard and Close").clicked() {
+                        return 2;
+                    }
+                    if ui.button("Save and Close").clicked() {
+                        return 3;
+                    }
+                    0
+                })
+                .inner
+            });
+            let action = response.inner;
+            if action == 1 || response.should_close() {
+                self.confirm_close = false;
+            }
+            if action == 2 || (action == 3 && self.save_changes_before_close()) {
+                self.confirm_close = false;
+                self.close_allowed = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        } else if let Some(path) = self.pending_config_load.clone() {
+            let response = egui::Modal::new(egui::Id::new("unsaved-config-load")).show(ctx, |ui| {
+                ui.heading("Replace unsaved configuration?");
+                ui.label("Load will discard the current configuration changes.");
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        return 1;
+                    }
+                    if ui.button("Discard and Load").clicked() {
+                        return 2;
+                    }
+                    0
+                })
+                .inner
+            });
+            if response.inner == 2 {
+                self.load_config(&path);
+            }
+            if response.inner != 0 || response.should_close() {
+                self.pending_config_load = None;
+            }
+        }
+    }
+
+    fn save_changes_before_close(&mut self) -> bool {
+        if self.experiment.dirty {
+            let Some(path) = self
+                .experiment
+                .path
+                .clone()
+                .or_else(|| self.pick_save_path())
+            else {
+                return false;
+            };
+            if !self.save_experiment(&path) {
+                return false;
+            }
+        }
+        if !self.demo && self.config_dirty {
+            let path = expand_home(self.config_path_text.trim());
+            if !self.save_config_to(&path) {
+                return false;
+            }
+        }
+        true
     }
 
     // ----- left rail -----------------------------------------------------
@@ -165,6 +321,13 @@ impl App {
 }
 
 /// `~/…` display form of a path, as TRKR shows its config path.
+/// A unit-switched period without float noise from the conversion
+/// (12 significant digits: 200 px → µm → px gives 200 again).
+fn snap_period(mut period: PeriodValue) -> PeriodValue {
+    period.value = snap_significant(period.value, 12);
+    period
+}
+
 pub(super) fn tilde(path: &std::path::Path) -> String {
     match slm_device::config::home_dir()
         .and_then(|home| path.strip_prefix(&home).ok().map(PathBuf::from))

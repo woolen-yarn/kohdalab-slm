@@ -106,7 +106,14 @@ fn demo_connect_apply_and_step_through_sweep() {
     h.get_by_label("Add Sweep").click();
     h.run_steps(1);
     assert_eq!(h.state().experiment.experiment.items.len(), 3);
-    for expected in [0u16, 10, 20] {
+    assert_eq!(h.state().selected, Some(0));
+    assert_eq!(last_code(&h), Some(512), "adding sweep does not apply");
+    h.get_by_label("Apply Row").click();
+    until(&mut h, "first sweep row", |a| {
+        a.pending.is_none() && a.showing_index() == Some(0)
+    });
+    assert_eq!(last_code(&h), Some(0));
+    for expected in [10u16, 20] {
         h.get_by_label("Next").click();
         until(&mut h, "next applied", |a| {
             a.pending.is_none() && matches!(a.status, ApplyStatus::Applied(..))
@@ -127,12 +134,12 @@ fn demo_connect_apply_and_step_through_sweep() {
     // Experiment tab: selecting a specific row sends only on Apply Row.
     h.get_by_label("Experiment").click();
     h.run_steps(2);
-    h.get_by_label("#1 0 code").click();
+    h.get_by_label("#1 Contrast level [code] = 0 code").click();
     h.run_steps(2);
     assert_eq!(last_code(&h), Some(10));
-    h.get_by_label("Selected · Row #1 · 0 code");
-    h.get_by_label("Applied · Row #2 · 10 code");
-    h.get_by_label("Save target · Row #1 · 0 code");
+    h.get_by_label("Selected · Row #1 · Contrast level [code] = 0 code");
+    h.get_by_label("Applied · Row #2 · Contrast level [code] = 10 code");
+    h.get_by_label("Save target · Row #1 · Contrast level [code] = 0 code");
     h.get_by_label("Apply Row").click();
     until(&mut h, "selected applied", |a| {
         a.pending.is_none() && a.showing_index() == Some(0)
@@ -348,6 +355,32 @@ fn wavelength_demo_reads_and_writes_calibration() {
 }
 
 #[test]
+fn loading_a_config_replaces_wavelength_input_and_clears_simulated_readback() {
+    let mut h = harness(false);
+    let mut config = h.state().config.clone();
+    config.output.backend = slm_device::backend::BackendKind::Demo;
+    config.profile.device_wavelength_nm = Some(830.);
+    let path = h.state().config_path.clone();
+    config.save(&path).unwrap();
+    h.get_by_label("Load").click();
+    h.get_by_label("Settings").click();
+    h.run_steps(3);
+    assert!(h.get_all_by_value("830").next().is_some());
+    h.get_by_label("Read Wavelength").click();
+    until(&mut h, "simulated wavelength read", |a| {
+        a.log
+            .iter()
+            .any(|line| line.text == "Simulated readback: 795 nm")
+    });
+    assert_eq!(h.state().config.profile.device_wavelength_nm, Some(830.));
+    assert!(h.get_all_by_value("830").next().is_some());
+    h.get_by_label("Load").click();
+    h.run_steps(3);
+    assert!(h.get_all_by_value("830").next().is_some());
+    h.get_by_label("Simulated USB calibration");
+}
+
+#[test]
 fn side_columns_collapse_with_edge_toggles() {
     let mut h = harness(true);
     h.run_steps(2);
@@ -368,6 +401,56 @@ fn wait_preview(h: &mut Harness<'static, App>) {
 }
 
 #[test]
+fn slm_output_view_shows_the_drawn_frame_until_disconnect() {
+    use crate::app::PreviewView;
+    let mut h = harness(true);
+    until(&mut h, "display list", |a| !a.displays.is_empty());
+    assert!(
+        h.state().output_preview_source().is_none(),
+        "nothing shown before Connect"
+    );
+    h.get_by_label("SLM Output").click();
+    h.run_steps(2);
+    assert_eq!(h.state().preview_view, PreviewView::Output);
+    h.get_by_label("Connect").click();
+    until(&mut h, "connected", |a| a.connected());
+    h.state_mut().uniform_code = 300;
+    h.get_by_label("Uniform").click();
+    h.run_steps(1);
+    h.get_by_label("Apply").click();
+    until(&mut h, "frame shown", |a| last_code_is(a, 300));
+    until(&mut h, "output image", |a| a.output_preview_ready());
+    let drawn = h.state().demo_control.lock().last_frame.clone().unwrap();
+    let output = h.state().output_preview.info.clone().unwrap();
+    assert_eq!(output.digest, drawn.digest());
+    assert_eq!((output.min_code, output.max_code_used), (300, 300));
+    // Editing the input changes only the input image; the output view keeps
+    // the drawn frame.
+    h.state_mut().uniform_code = 10;
+    h.run_steps(3);
+    wait_preview(&mut h);
+    until(&mut h, "output image", |a| a.output_preview_ready());
+    assert_eq!(h.state().preview.info.as_ref().unwrap().min_code, 10);
+    assert_eq!(
+        h.state().output_preview.info.as_ref().unwrap().digest,
+        drawn.digest()
+    );
+    h.get_by_label("Disconnect").click();
+    until(&mut h, "disconnected", |a| !a.connected());
+    h.run_steps(2);
+    assert!(h.state().shown_output.is_none());
+    assert!(h.state().output_preview_source().is_none());
+    // The input preview is unaffected by the output.
+    assert_eq!(h.state().preview.info.as_ref().unwrap().min_code, 10);
+}
+
+fn last_code_is(app: &App, code: u16) -> bool {
+    app.shown_output
+        .as_ref()
+        .is_some_and(|s| s.receipt.uniform_code == Some(code))
+}
+
+#[test]
 fn input_pattern_preview_matches_input_and_never_sends() {
     use slm_core::{AngleValue, PatternSpec};
     let mut h = harness(true);
@@ -375,7 +458,7 @@ fn input_pattern_preview_matches_input_and_never_sends() {
     h.get_by_label("Connect").click();
     until(&mut h, "connected", |a| a.connected());
     let sent_before = shows(&h);
-    let profile = slm_device::DeviceProfile::santec_slm200_candidate().generation;
+    let profile = h.state().config.profile.generation;
 
     // Uniform: preview digest equals the frame Apply would send.
     h.state_mut().uniform_code = 300;
@@ -431,7 +514,7 @@ fn input_pattern_preview_matches_input_and_never_sends() {
     h.run_steps(2);
     wait_preview(&mut h);
     h.get_by_label_contains("List row #3");
-    h.get_by_label("Save target · Row #3 · 20 code");
+    h.get_by_label("Save target · Row #3 · Contrast level [code] = 20 code");
     assert_eq!(h.state().preview.info.as_ref().unwrap().max_code_used, 20);
 
     // Experiment: the selected row.
@@ -468,7 +551,7 @@ fn settings_window_keeps_the_patterns_list_visible() {
     h.run_steps(2);
     assert!(h.state().settings_open);
     assert_eq!(h.get_by_label("Remove All…").rect(), list_before);
-    h.get_by_label_contains("Saved by Config Save");
+    h.get_by_label_contains("Use Settings, then Config Save");
     // Connecting keeps the section open but locks it.
     h.get_by_label("Connect").click();
     until(&mut h, "connected", |a| a.connected());
@@ -532,6 +615,429 @@ fn startup_fit_folds_panels_and_caps_the_minimum() {
     h.run_steps(2);
     assert!(!h.state().left_collapsed && h.state().right_collapsed);
     h.get_by_label("Connect");
+}
+
+fn pick_colormap(h: &mut Harness<'static, App>, from: &str, to: &str) {
+    h.get_by_value(from).click();
+    h.run_steps(2);
+    h.get_all_by_label(to).last().unwrap().click();
+    h.run_steps(2);
+}
+
+#[test]
+fn colormap_selector_updates_preview_and_restores_from_config() {
+    use slm_core::heatmap::Colormap;
+    let mut h = harness(false);
+    assert_eq!(h.state().config.preview_colormap, Colormap::Grayscale);
+    h.state_mut().uniform_code = 700;
+    h.run_steps(1);
+    wait_preview(&mut h);
+    let gray = h.state().preview.info.clone().unwrap();
+    assert_eq!(gray.colormap, Colormap::Grayscale);
+
+    // Switching is immediate: the old image no longer counts as current,
+    // and the new one has the same codes and digest in other colors.
+    pick_colormap(&mut h, "Grayscale", "Viridis");
+    assert_eq!(h.state().config.preview_colormap, Colormap::Viridis);
+    assert!(h.state().config_dirty);
+    wait_preview(&mut h);
+    let viridis = h.state().preview.info.clone().unwrap();
+    assert_eq!(viridis.colormap, Colormap::Viridis);
+    assert_eq!(viridis.digest, gray.digest);
+    assert_eq!(
+        (viridis.min_code, viridis.max_code_used, viridis.scale_max),
+        (700, 700, 1023)
+    );
+    pick_colormap(&mut h, "Viridis", "Rainbow");
+    wait_preview(&mut h);
+    assert_eq!(
+        h.state().preview.info.as_ref().unwrap().colormap,
+        Colormap::Rainbow
+    );
+    pick_colormap(&mut h, "Rainbow", "Viridis");
+    wait_preview(&mut h);
+
+    // Config Save writes it; Load restores it.
+    h.get_by_label("Save").click();
+    h.run_steps(2);
+    assert!(!h.state().config_dirty);
+    let path = h.state().config_path.clone();
+    assert_eq!(
+        slm_device::AppConfig::load(&path)
+            .unwrap()
+            .0
+            .preview_colormap,
+        Colormap::Viridis
+    );
+    pick_colormap(&mut h, "Viridis", "Grayscale");
+    h.get_by_label("Load").click();
+    h.run_steps(2);
+    assert_eq!(h.state().config.preview_colormap, Colormap::Grayscale);
+    h.get_by_label("Discard and Load").click();
+    h.run_steps(2);
+    assert_eq!(h.state().config.preview_colormap, Colormap::Viridis);
+    wait_preview(&mut h);
+    assert_eq!(
+        h.state().preview.info.as_ref().unwrap().colormap,
+        Colormap::Viridis
+    );
+}
+
+#[test]
+fn colormap_never_changes_what_is_sent() {
+    use slm_core::heatmap::Colormap;
+    let mut h = harness(true);
+    until(&mut h, "display list", |a| !a.displays.is_empty());
+    h.get_by_label("Connect").click();
+    until(&mut h, "connected", |a| a.connected());
+    // Applied list row: preview it under each colormap.
+    h.state_mut().uniform_code = 321;
+    h.run_steps(1);
+    h.get_by_label("Add to List").click();
+    h.run_steps(1);
+    h.get_by_label("Experiment").click();
+    h.run_steps(1);
+    h.state_mut().selected = Some(0);
+    h.run_steps(1);
+    h.get_by_label("Apply Row").click();
+    until(&mut h, "row applied", |a| {
+        a.pending.is_none() && matches!(a.status, ApplyStatus::Applied(..))
+    });
+    let sent = h.state().demo_control.lock().last_frame.clone().unwrap();
+    let shows_before = shows(&h);
+    for (from, to) in [("Grayscale", "Viridis"), ("Viridis", "Rainbow")] {
+        pick_colormap(&mut h, from, to);
+        wait_preview(&mut h);
+        let info = h.state().preview.info.clone().unwrap();
+        assert_eq!(info.digest, sent.digest(), "{to}: same codes as sent");
+    }
+    assert_eq!(h.state().config.preview_colormap, Colormap::Rainbow);
+    assert_eq!(shows(&h), shows_before, "a colormap change never sends");
+    assert_eq!(last_code(&h), Some(321));
+}
+
+#[test]
+fn name_changes_are_dirty_and_close_can_be_cancelled() {
+    let mut h = harness(true);
+    h.get_by_label("Experiment").click();
+    h.run_steps(2);
+    h.get_all_by_value("Untitled").next().unwrap().click();
+    h.run_steps(1);
+    h.get_all_by_value("Untitled")
+        .next()
+        .unwrap()
+        .type_text("changed");
+    h.run_steps(2);
+    assert!(h.state().experiment.dirty);
+    assert!(!h.state_mut().request_close());
+    h.run_steps(2);
+    h.get_by_label("Save changes before closing?");
+    h.get_by_label("Cancel").click();
+    h.run_steps(2);
+    assert!(h.state().experiment.dirty);
+    h.get_by_label("New List").click();
+    h.run_steps(2);
+    h.get_by_label("Discard and Continue");
+}
+
+#[test]
+fn failed_save_and_close_keeps_document_open_and_dirty() {
+    let mut h = harness(true);
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("foreign.json");
+    std::fs::write(&bad, "not a list").unwrap();
+    h.state_mut().experiment.path = Some(bad.clone());
+    h.state_mut().experiment.dirty = true;
+    assert!(!h.state_mut().request_close());
+    h.run_steps(2);
+    h.get_by_label("Save and Close").click();
+    h.run_steps(2);
+    h.get_by_label("Save changes before closing?");
+    assert!(h.state().experiment.dirty);
+    assert_eq!(std::fs::read_to_string(bad).unwrap(), "not a list");
+}
+
+#[test]
+fn config_failed_save_keeps_active_path_and_dirty_state() {
+    let mut h = harness(false);
+    let active = h.state().config_path.clone();
+    let bad = active.with_file_name("foreign.json");
+    std::fs::write(&bad, "{\"schema_version\":99}").unwrap();
+    h.state_mut().config_dirty = true;
+    assert!(!h.state_mut().save_config_to(&bad));
+    assert_eq!(h.state().config_path, active);
+    assert!(h.state().config_dirty);
+    assert_eq!(
+        std::fs::read_to_string(bad).unwrap(),
+        "{\"schema_version\":99}"
+    );
+}
+
+#[test]
+fn export_runs_in_background_with_snapshot_and_closing_guard() {
+    let mut h = harness(true);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("export");
+    h.state_mut().config.profile.generation.raster = slm_core::Raster {
+        width: 6,
+        height: 4,
+    };
+    h.get_by_label("Add to List").click();
+    h.run_steps(2);
+    h.state_mut().export_experiment(&out);
+    assert!(h.state().export_progress.is_some());
+    assert!(!h.state_mut().request_close());
+    h.state_mut().experiment.experiment.name = "changed after export".into();
+    until(&mut h, "export completion", |a| a.export_progress.is_none());
+    let value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(value["items"].as_array().unwrap().len(), 1);
+    assert_ne!(value["experiment_name"], "changed after export");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn mac_installed_fallback_can_draw_japanese_names() {
+    let h = harness(true);
+    assert!(
+        h.ctx
+            .fonts_mut(|fonts| fonts.has_glyphs(&egui::FontId::proportional(13.), "テスト日本語"))
+    );
+}
+
+#[test]
+fn close_waits_for_reset_and_failure_requires_explicit_choice() {
+    let mut h = harness(true);
+    until(&mut h, "display list", |a| !a.displays.is_empty());
+    h.get_by_label("Connect").click();
+    until(&mut h, "connected", |a| a.connected());
+    h.state().demo_control.lock().fail_next_show = Some("injected closing reset failure".into());
+    assert!(!h.state_mut().request_close());
+    until(&mut h, "reset failure", |a| {
+        a.log
+            .iter()
+            .any(|l| l.text.contains("injected closing reset failure"))
+    });
+    assert!(!h.state_mut().request_close());
+    h.run_steps(2);
+    h.get_by_label("Close Anyway").click();
+    h.run_steps(1);
+    assert!(h.state_mut().request_close());
+}
+
+#[test]
+fn successful_close_resets_before_allowing_exit() {
+    let mut h = harness(true);
+    until(&mut h, "display list", |a| !a.displays.is_empty());
+    h.get_by_label("Connect").click();
+    until(&mut h, "connected", |a| a.connected());
+    let before = shows(&h);
+    assert!(!h.state_mut().request_close());
+    until(&mut h, "shutdown receipt", |a| {
+        a.log
+            .iter()
+            .any(|l| l.text.contains("Output session ended"))
+    });
+    assert_eq!(shows(&h), before + 1);
+    assert_eq!(last_code(&h), Some(0));
+    assert!(h.state_mut().request_close());
+}
+
+#[test]
+fn undo_remove_restores_rows_without_losing_later_additions_or_applying() {
+    let mut h = harness(true);
+    until(&mut h, "display list", |a| !a.displays.is_empty());
+    h.get_by_label("Connect").click();
+    until(&mut h, "connected", |a| a.connected());
+    for code in [100, 200] {
+        h.state_mut().uniform_code = code;
+        h.get_by_label("Add to List").click();
+        h.run_steps(2);
+    }
+    let removed_id = h.state().experiment.experiment.items[1].id.clone();
+    let before = shows(&h);
+    h.get_by_label("Remove Selected").click();
+    h.run_steps(2);
+    h.state_mut().uniform_code = 300;
+    h.get_by_label("Add to List").click();
+    h.run_steps(2);
+    h.get_by_label("Undo Remove").click();
+    h.run_steps(2);
+    assert_eq!(h.state().experiment.experiment.items.len(), 3);
+    assert_eq!(h.state().experiment.experiment.items[1].id, removed_id);
+    assert_eq!(shows(&h), before);
+    assert!(h.state().experiment.dirty);
+}
+
+#[test]
+fn single_save_is_async_and_uses_click_time_snapshot() {
+    let mut h = harness(true);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("snapshot.csv");
+    h.state_mut().config.profile.generation.raster = slm_core::Raster {
+        width: 6,
+        height: 4,
+    };
+    h.state_mut().uniform_code = 123;
+    h.state_mut()
+        .save_preview_to(&out, crate::preview::SaveKind::Csv);
+    assert!(h.state().export_progress.is_some());
+    assert!(!h.state_mut().request_close());
+    h.state_mut().uniform_code = 456;
+    until(&mut h, "single save completion", |a| {
+        a.export_progress.is_none()
+    });
+    let text = std::fs::read_to_string(out).unwrap();
+    assert!(text.contains("123"));
+    assert!(!text.contains("456"));
+    h.state_mut()
+        .save_preview_to(dir.path(), crate::preview::SaveKind::Csv);
+    until(&mut h, "save failure", |a| a.export_progress.is_none());
+    assert!(
+        h.state()
+            .log
+            .iter()
+            .any(|l| l.level == crate::app::Level::Error)
+    );
+}
+
+#[test]
+fn settings_are_drafts_until_use_and_cancel_discards() {
+    let mut h = harness(true);
+    let old = h.state().config.profile.generation.optics.pixel_pitch_um;
+    h.get_by_label("Settings").click();
+    h.run_steps(2);
+    h.get_all_by_value(&old.to_string()).next().unwrap().click();
+    h.run_steps(1);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.get_all_by_value(&old.to_string())
+        .next()
+        .unwrap()
+        .type_text("20");
+    h.run_steps(2);
+    assert_eq!(
+        h.state().config.profile.generation.optics.pixel_pitch_um,
+        old
+    );
+    h.get_by_label("Cancel Settings").click();
+    h.run_steps(2);
+    assert_eq!(
+        h.state().config.profile.generation.optics.pixel_pitch_um,
+        old
+    );
+    assert!(!h.state().settings_open);
+}
+
+#[test]
+fn settings_use_commits_draft_without_sending() {
+    let mut h = harness(true);
+    let old = h.state().config.profile.generation.optics.pixel_pitch_um;
+    h.get_by_label("Settings").click();
+    h.run_steps(2);
+    h.get_all_by_value(&old.to_string()).next().unwrap().click();
+    h.run_steps(1);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.get_all_by_value(&old.to_string())
+        .next()
+        .unwrap()
+        .type_text("20");
+    h.run_steps(2);
+    h.get_by_label("Use Settings").click();
+    h.run_steps(2);
+    assert_eq!(
+        h.state().config.profile.generation.optics.pixel_pitch_um,
+        20.
+    );
+    assert!(h.state().config_dirty);
+    assert_eq!(shows(&h), 0);
+}
+
+#[test]
+fn list_shortcuts_apply_save_and_undo_but_not_while_typing() {
+    let mut h = harness(true);
+    let dir = tempfile::tempdir().unwrap();
+    h.state_mut().experiment.path = Some(dir.path().join("list.json"));
+    until(&mut h, "display list", |a| !a.displays.is_empty());
+    h.get_by_label("Connect").click();
+    until(&mut h, "connected", |a| a.connected());
+    h.get_by_label("Auto-apply on click").click();
+    h.state_mut().uniform_code = 12;
+    h.get_by_label("Add to List").click();
+    h.run_steps(2);
+    h.get_by_label("#1 Uniform code 12").click();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    until(&mut h, "keyboard apply", |a| a.showing_index() == Some(0));
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    h.run_steps(2);
+    assert!(!h.state().experiment.dirty);
+    assert!(dir.path().join("list.json").is_file());
+    h.get_by_label("Remove Selected").click();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(2);
+    assert_eq!(h.state().experiment.experiment.items.len(), 1);
+    h.get_by_label("Experiment").click();
+    h.run_steps(2);
+    h.get_all_by_value("Untitled").next().unwrap().click();
+    h.run_steps(1);
+    let before = shows(&h);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    assert_eq!(shows(&h), before, "typing cannot trigger apply");
+}
+
+#[test]
+fn compact_numeric_display_and_invalid_text_preserve_full_value() {
+    let mut h = harness(true);
+    let exact = 123.1234567890123;
+    h.state_mut().single.wave.period.value = exact;
+    h.get_by_label("Single Wave").click();
+    h.run_steps(2);
+    assert_eq!(h.state().single.wave.period.value, exact);
+    h.get_all_by_value("123.123").next().unwrap().click();
+    h.run_steps(2);
+    assert_eq!(h.state().single.wave.period.value, exact);
+    h.get_all_by_value(&exact.to_string())
+        .next()
+        .expect("focused numeric field shows full round-trip precision");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("NaN".into()));
+    h.run_steps(2);
+    assert_eq!(h.state().single.wave.period.value, exact);
+}
+
+#[test]
+fn closing_with_settings_draft_requires_explicit_resolution() {
+    let mut h = harness(true);
+    let old = h.state().config.profile.generation.optics.pixel_pitch_um;
+    h.get_by_label("Settings").click();
+    h.run_steps(2);
+    h.get_all_by_value(&old.to_string()).next().unwrap().click();
+    h.run_steps(1);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.get_all_by_value(&old.to_string())
+        .next()
+        .unwrap()
+        .type_text("20");
+    h.run_steps(2);
+    assert!(!h.state_mut().request_close());
+    h.run_steps(2);
+    assert!(h.state().settings_open);
+    assert_eq!(
+        h.state().config.profile.generation.optics.pixel_pitch_um,
+        old
+    );
+    h.get_by_label("Cancel Settings").click();
+    h.run_steps(2);
+    assert!(!h.state().settings_open);
+    assert!(!h.state_mut().request_close()); // async shutdown begins only now
+    until(&mut h, "clean shutdown", |a| {
+        a.log
+            .iter()
+            .any(|l| l.text.contains("Already disconnected"))
+    });
+    assert!(h.state_mut().request_close());
 }
 
 /// Sends one request on a background thread while the GUI keeps stepping,
@@ -1391,4 +1897,271 @@ fn python_sdk_drives_the_demo_gui_without_real_output() {
         "connect, applies, reset and stop: {}",
         demo.shows
     );
+}
+
+/// Demo `model` on its own simulated display with a simulated confirmation.
+fn use_model(h: &mut Harness<'static, App>, model: slm_device::SlmModel) {
+    let app = h.state_mut();
+    app.config.profile = app.config.profile.switched_to(model);
+    let display =
+        slm_device::demo::demo_displays()[slm_device::demo::demo_display_for(model)].selection();
+    app.config.output.confirmed_mode = Some(slm_device::ModeConfirmation::for_profile(
+        &app.config.profile,
+        model.default_video_mode().mode,
+        display.monitor_device_path.clone(),
+        "Demo: simulated confirmation, no hardware".into(),
+        0,
+    ));
+    app.config.output.display = Some(display);
+    app.exulus = crate::app::ExulusPanel::from_profile(&app.config.profile);
+    h.run_steps(2);
+}
+
+#[test]
+fn exulus_hd_usb_reads_warns_writes_verified_and_locks_while_connected() {
+    use slm_device::exulus_usb::{ExulusUsbKind, PhaseStrokeMode};
+    let mut h = harness(true);
+    until(&mut h, "display list", |a| !a.displays.is_empty());
+    use_model(&mut h, slm_device::SlmModel::ThorlabsExulusHd2);
+    let demo = h.state().demo_control.clone();
+    h.get_by_label("Settings").click();
+    h.run_steps(3);
+    h.get_by_label("Save as device default after a verified Set");
+    h.get_by_label("Scan USB").click();
+    until(&mut h, "USB scan", |a| {
+        !a.exulus.busy && !a.exulus.devices.is_empty()
+    });
+    assert_eq!(h.state().exulus.serial, "DEMO-HD-0001");
+    // The built-in test pattern is on: the readback warns that HDMI is ignored.
+    demo.with_exulus(ExulusUsbKind::Hd, |d| d.test_pattern = true);
+    h.get_by_label("Read USB").click();
+    until(&mut h, "USB read", |a| {
+        a.config.profile.exulus_usb.is_some()
+    });
+    h.run_steps(2);
+    assert!(
+        h.state()
+            .config
+            .profile
+            .exulus_usb
+            .as_ref()
+            .is_some_and(|s| s.test_pattern_on())
+    );
+    assert!(
+        h.state()
+            .log
+            .iter()
+            .any(|l| l.text.contains("ignores HDMI"))
+    );
+    // Set: Half Wave, H-flip, test pattern off, saved as default.
+    h.state_mut().exulus.phase_stroke = PhaseStrokeMode::HalfWave;
+    h.get_by_label("H-flip").click();
+    h.get_by_label("Save as device default after a verified Set")
+        .click();
+    h.run_steps(2);
+    h.get_by_label("Set USB").click();
+    until(&mut h, "USB write", |a| {
+        a.config
+            .profile
+            .exulus_usb
+            .as_ref()
+            .is_some_and(|s| s.phase_stroke == Some(PhaseStrokeMode::HalfWave))
+    });
+    let state = h.state().config.profile.exulus_usb.clone().unwrap();
+    assert!(state.flip_h && !state.flip_v && state.test_pattern == Some(false));
+    assert_eq!(demo.with_exulus(ExulusUsbKind::Hd, |d| d.saved_defaults), 1);
+    // A write the device does not take clears the record as unverified.
+    demo.with_exulus(ExulusUsbKind::Hd, |d| d.ignore_next_write = true);
+    h.get_by_label("H-flip").click();
+    h.run_steps(2);
+    h.get_by_label("Set USB").click();
+    until(&mut h, "unverified write", |a| !a.exulus.busy);
+    assert_eq!(h.state().config.profile.exulus_usb, None);
+    assert!(
+        h.state()
+            .exulus
+            .status
+            .as_ref()
+            .is_some_and(|(t, _)| t.contains("unverified"))
+    );
+    assert_eq!(demo.with_exulus(ExulusUsbKind::Hd, |d| d.saved_defaults), 1);
+    // Nothing goes to USB while video output is connected.
+    h.get_by_label("Cancel Settings").click();
+    h.run_steps(2);
+    h.get_by_label("Connect").click();
+    until(&mut h, "connected", |a| a.connected());
+    h.state_mut().request_exulus(crate::app::ExulusOp::Read);
+    assert!(!h.state().exulus.busy);
+    assert_eq!(shows(&h), 1, "only the reset frame of Connect");
+}
+
+#[test]
+fn exulus_se_usb_offers_flip_only() {
+    let mut h = harness(true);
+    use_model(&mut h, slm_device::SlmModel::ThorlabsExulusSe1);
+    h.get_by_label("Settings").click();
+    h.run_steps(3);
+    h.get_by_label("H-flip");
+    assert!(
+        h.query_by_label("Save as device default after a verified Set")
+            .is_none()
+    );
+    h.get_by_label("Scan USB").click();
+    until(&mut h, "USB scan", |a| {
+        !a.exulus.busy && !a.exulus.devices.is_empty()
+    });
+    h.get_by_label("V-flip").click();
+    h.run_steps(2);
+    h.get_by_label("Set USB").click();
+    until(&mut h, "USB write", |a| {
+        a.config.profile.exulus_usb.is_some()
+    });
+    let state = h.state().config.profile.exulus_usb.clone().unwrap();
+    assert!(state.flip_v && state.phase_stroke.is_none() && state.test_pattern.is_none());
+}
+
+#[test]
+fn usb_control_waits_for_a_confirmed_model_change_and_readbacks_never_cross() {
+    let mut h = harness(true);
+    // Confirmed: Santec with a wavelength readback.
+    h.state_mut().config.profile.device_wavelength_nm = Some(795.);
+    h.get_by_label("Settings").click();
+    h.run_steps(3);
+    // Draft: EXULUS-HD2, not yet confirmed. USB control is off.
+    let draft = h
+        .state()
+        .config
+        .profile
+        .switched_to(slm_device::SlmModel::ThorlabsExulusHd2);
+    h.state_mut().settings_draft = Some(draft);
+    h.run_steps(3);
+    h.get_by_label("Click Use Settings before using USB control for the new model.");
+    h.get_by_label("Scan USB").click();
+    h.run_steps(3);
+    assert!(
+        !h.state().exulus.busy,
+        "USB disabled while the model is a draft"
+    );
+    assert_eq!(
+        h.state().config.profile.device_wavelength_nm,
+        Some(795.),
+        "the confirmed Santec readback is untouched by the draft"
+    );
+    // Confirming the model drops the Santec readback; USB control returns.
+    h.get_by_label("Use Settings").click();
+    h.run_steps(3);
+    let profile = &h.state().config.profile;
+    assert_eq!(profile.model, slm_device::SlmModel::ThorlabsExulusHd2);
+    assert_eq!(profile.device_wavelength_nm, None);
+    assert_eq!(profile.exulus_usb, None);
+    h.get_by_label("Settings").click();
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("Click Use Settings before using USB control for the new model.")
+            .is_none()
+    );
+    h.get_by_label("Scan USB").click();
+    until(&mut h, "USB scan", |a| {
+        !a.exulus.busy && !a.exulus.devices.is_empty()
+    });
+}
+
+#[test]
+fn custom_slm_settings_clamp_codes_and_clear_the_mode_confirmation() {
+    use slm_device::encoding::PixelEncoding;
+    let mut h = harness(true);
+    h.state_mut().uniform_code = 900;
+    h.get_by_label("Settings").click();
+    h.run_steps(3);
+    // Draft: a 1280 × 1024 8-bit Custom SLM.
+    let mut draft = h
+        .state()
+        .config
+        .profile
+        .switched_to(slm_device::SlmModel::Custom);
+    draft.generation.raster = slm_core::Raster {
+        width: 1280,
+        height: 1024,
+    };
+    draft.custom.as_mut().unwrap().name = "Bench SLM".into();
+    h.state_mut().settings_draft = Some(draft);
+    h.run_steps(3);
+    h.get_by_label("Resolution, refresh or encoding changes clear the mode confirmation.");
+    h.get_by_label("Use Settings").click();
+    h.run_steps(3);
+    {
+        let app = h.state();
+        assert_eq!(app.config.profile.model, slm_device::SlmModel::Custom);
+        assert_eq!(app.config.profile.generation.max_code, 255);
+        assert!(app.uniform_code <= 255, "{}", app.uniform_code);
+        assert!(app.config.output.confirmed_mode.is_none());
+        assert_eq!(app.config.profile.display_label(), "Custom (Bench SLM)");
+    }
+    // Confirm it, then change only the encoding: the confirmation goes.
+    let profile = h.state().config.profile.clone();
+    let path = h
+        .state()
+        .config
+        .output
+        .display
+        .clone()
+        .unwrap()
+        .monitor_device_path;
+    h.state_mut().config.output.confirmed_mode = Some(slm_device::ModeConfirmation::for_profile(
+        &profile,
+        slm_device::InputMode::Custom,
+        path,
+        "checked".into(),
+        1,
+    ));
+    h.get_by_label("Settings").click();
+    h.run_steps(3);
+    let mut ten = profile.clone();
+    ten.set_custom_encoding(PixelEncoding::SantecTable6);
+    h.state_mut().settings_draft = Some(ten);
+    h.run_steps(3);
+    h.get_by_label("Use Settings").click();
+    h.run_steps(3);
+    let app = h.state();
+    assert_eq!(app.config.profile.generation.max_code, 1023);
+    assert!(app.config.output.confirmed_mode.is_none());
+    assert!(
+        app.log
+            .iter()
+            .any(|l| l.text.contains("confirm the input mode again"))
+    );
+}
+
+#[test]
+fn api_reports_the_model_and_waits_for_unconfirmed_device_settings() {
+    let mut h = harness(true);
+    until(&mut h, "display list", |a| !a.displays.is_empty());
+    let status = api_status(&h);
+    assert_eq!(status["native"]["model"], "santec_slm_200", "{status}");
+    let config = call(&mut h, "config", json!({}));
+    assert_eq!(config["result"]["profile"]["model_label"], "Santec SLM-200");
+    // An unconfirmed model change in Device Settings: the API cannot
+    // connect with the old profile behind the operator's back.
+    let draft = h
+        .state()
+        .config
+        .profile
+        .switched_to(slm_device::SlmModel::ThorlabsExulusSe1);
+    h.state_mut().settings_draft = Some(draft);
+    h.run_steps(1);
+    assert_eq!(api_status(&h)["native"]["settings_pending"], true);
+    let mut py = Client::new();
+    assert_eq!(mutate(&mut h, &mut py, "acquire", json!({}))["ok"], true);
+    let r = mutate(&mut h, &mut py, "connect", json!({}));
+    assert_eq!(r["error"]["code"], "safety", "{r}");
+    assert!(!h.state().connected());
+    // While leased, the Settings window cannot confirm edits either.
+    assert!(h.state().lease_block().is_some());
+    h.state_mut().settings_draft = None;
+    h.run_steps(1);
+    let job = mutate(&mut h, &mut py, "connect", json!({}));
+    let r = wait_for_receipt(&mut h, &job, Some(&mut py));
+    assert_eq!(r["status"], "completed", "{r}");
+    let r = mutate(&mut h, &mut py, "release", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
 }

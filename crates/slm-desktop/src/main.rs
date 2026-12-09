@@ -28,6 +28,7 @@ mod icon_tests {
         assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
     }
 }
+mod journal;
 mod layout;
 mod preview;
 mod smoke;
@@ -50,9 +51,13 @@ fn run_gui(options: app::AppOptions) -> Result<(), String> {
 fn run_gui_sized(options: app::AppOptions, size: [f32; 2], view: &str) -> Result<(), String> {
     let view = view.to_string();
     let title = if options.demo {
-        "KohdaLab SLM · DEMO · SIMULATED"
+        concat!(
+            "KohdaLab SLM v",
+            env!("CARGO_PKG_VERSION"),
+            " · DEMO · SIMULATED"
+        )
     } else {
-        "KohdaLab SLM"
+        concat!("KohdaLab SLM v", env!("CARGO_PKG_VERSION"))
     };
     eframe::run_native(
         title,
@@ -89,10 +94,46 @@ fn main() {
         [flag, _] => flag == "--config",
         _ => false,
     };
+    #[cfg(windows)]
+    if let [flag, device, nm] = args.as_slice()
+        && flag == "--wavelength-helper"
+    {
+        let result = device
+            .parse::<u32>()
+            .ok()
+            .filter(|d| (1..=255).contains(d))
+            .zip(nm.parse::<u32>().ok())
+            .ok_or_else(|| "Invalid wavelength helper arguments".to_string())
+            .and_then(|(device, nm)| {
+                if nm != 0 && !slm_device::wavelength::SANTEC_WAVELENGTH_NM.contains(&nm) {
+                    return Err("Invalid wavelength".into());
+                }
+                slm_device::wavelength::wavelength_helper(device, (nm != 0).then_some(nm))
+            });
+        println!(
+            "{}",
+            serde_json::to_string(&result).expect("serialize helper result")
+        );
+        return;
+    }
+    #[cfg(windows)]
+    if let [flag, request] = args.as_slice()
+        && flag == "--exulus-usb-helper"
+    {
+        let result = serde_json::from_str::<slm_device::exulus_usb::ExulusUsbRequest>(request)
+            .map_err(|e| format!("Invalid EXULUS USB helper request: {e}"))
+            .and_then(|request| slm_device::exulus_usb::exulus_usb_helper(&request));
+        println!(
+            "{}",
+            serde_json::to_string(&result).expect("serialize helper result")
+        );
+        return;
+    }
     let result = match args.as_slice() {
         _ if gui_api && !interactive => {
             Err("--gui-api works only with no args, --config <path>, --demo[-wavelength]".into())
         }
+        [flag] if flag == "--version" => { println!("KohdaLab SLM {}", env!("CARGO_PKG_VERSION")); Ok(()) },
         [] => match slm_device::config::default_config_path() {
             Some(config_path) => run_gui(app::AppOptions {
                 config_path,

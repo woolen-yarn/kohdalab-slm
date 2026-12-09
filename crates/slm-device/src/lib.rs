@@ -11,6 +11,7 @@ pub mod config;
 pub mod demo;
 pub mod display;
 pub mod encoding;
+pub mod exulus_usb;
 pub mod profile;
 pub mod wavelength;
 #[cfg(windows)]
@@ -20,6 +21,6 @@ pub mod worker;
 pub use backend::{BackendKind, OutputBackend, OutputTarget, ShowReceipt, Verification};
 pub use config::{AppConfig, ModeConfirmation, OutputConfig};
 pub use display::{BlockReason, DisplayInfo, DisplaySelection, OutputRequirements};
-pub use encoding::InputMode;
+pub use encoding::{InputMode, PixelEncoding};
 pub use profile::{DeviceProfile, SlmModel};
-pub use worker::{ApplyItem, Command, DeviceState, DeviceWorker, Event, FrameSource};
+pub use worker::{ApplyItem, Command, DeviceState, DeviceWorker, Event, FrameSource, ShownFrame};

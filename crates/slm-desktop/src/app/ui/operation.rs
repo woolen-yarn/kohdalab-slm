@@ -1,22 +1,12 @@
 //! Center operation card: the tab row with the External control state,
 //! the form dispatch, and the Output + Run side panel.
 
-use super::{
-    EXTERNAL_AVAILABLE, EXTERNAL_AVAILABLE_TIP, EXTERNAL_LEASED, EXTERNAL_LEASED_TIP,
-    EXTERNAL_UNVERIFIED, EXTERNAL_UNVERIFIED_TIP, EXTERNAL_WAITING, EXTERNAL_WAITING_TIP, H,
-};
-use crate::app::{App, Tab};
-use crate::layout::{Form, Tone, rect};
-use crate::theme::{self, AMBER, BORDER, ERROR, MUTED, TEAL, TEXT};
-use eframe::egui::{self, Pos2, Rect, RichText, Vec2};
-use slm_core::PatternSpec;
-use slm_device::backend::BackendKind;
-use slm_device::worker::DeviceState;
+use super::*;
 
 impl App {
     // ----- center --------------------------------------------------------
 
-    pub(super) fn operation(&mut self, ui: &mut egui::Ui, area: Rect) {
+    pub(in crate::app) fn operation(&mut self, ui: &mut egui::Ui, area: Rect) {
         let widths = [74., 92., 86., 62., 88.];
         let mut x = area.min.x;
         for (i, tab) in Tab::ALL.into_iter().enumerate() {
@@ -61,7 +51,7 @@ impl App {
                     .layout(egui::Layout::right_to_left(egui::Align::Center)),
                 |ui| {
                     fn button(label: &str) -> egui::Button<'static> {
-                        egui::Button::new(RichText::new(label).size(12.))
+                        egui::Button::new(egui::RichText::new(label).size(12.))
                             .min_size(Vec2::new(0., 22.))
                             .corner_radius(6)
                     }
@@ -77,8 +67,11 @@ impl App {
                         .on_hover_text("End the external lease; the output stays as it is")
                         .on_disabled_hover_text("No client holds the lease")
                         .clicked();
-                    ui.add(egui::Label::new(RichText::new(text).size(12.).color(color)).truncate())
-                        .on_hover_text(tip);
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(text).size(12.).color(color))
+                            .truncate(),
+                    )
+                    .on_hover_text(tip);
                 },
             );
             if stop {
@@ -114,7 +107,7 @@ impl App {
         self.output_run(ui, page.min, side_x, side);
     }
 
-    fn form_spec(&self) -> Option<(String, PatternSpec)> {
+    pub(in crate::app) fn form_spec(&self) -> Option<(String, PatternSpec)> {
         match self.tab {
             Tab::Uniform => Some((
                 format!("Uniform code {}", self.uniform_code),
@@ -126,7 +119,13 @@ impl App {
         }
     }
 
-    fn output_run(&mut self, ui: &mut egui::Ui, origin: Pos2, side_x: f32, side: f32) {
+    pub(in crate::app) fn output_run(
+        &mut self,
+        ui: &mut egui::Ui,
+        origin: Pos2,
+        side_x: f32,
+        side: f32,
+    ) {
         let profile = self.config.profile.generation;
         let form = self.form_spec();
         let valid = form.as_ref().map(|(_, s)| s.validate(&profile));
@@ -146,10 +145,15 @@ impl App {
             DeviceState::Connecting => ("Connecting…".into(), AMBER),
             DeviceState::Connected { mode, .. } => (
                 format!(
-                    "Connected · {}{}",
+                    "Connected · {}{}{}",
                     mode.short(),
                     if self.config.output.backend == BackendKind::Demo {
                         " · simulated"
+                    } else {
+                        ""
+                    },
+                    if self.control.lease.is_some() {
+                        " · External"
                     } else {
                         ""
                     }
@@ -229,23 +233,66 @@ impl App {
             &format!("Save target · {target}"),
             MUTED,
         );
-        for (png, label, px, bw) in [
-            (false, "Save CSV…", x, half),
-            (true, "Save PNG…", x + half + 6., width - half - 6.),
-        ] {
+        // 8-bit models also offer the raw-code gray PNG that the Thorlabs
+        // software loads in File Mode.
+        let gray = self.config.profile.generation.max_code <= 255;
+        let third = ((width - 12.) / 3.).floor();
+        let buttons: Vec<(SaveKind, &str, f32, f32, &str)> = if gray {
+            vec![
+                (
+                    SaveKind::Csv,
+                    "CSV…",
+                    x,
+                    third,
+                    "Save the current Input Pattern as CSV",
+                ),
+                (
+                    SaveKind::Heatmap,
+                    "PNG…",
+                    x + third + 6.,
+                    third,
+                    "Save the code heatmap in the preview colormap",
+                ),
+                (
+                    SaveKind::Gray8,
+                    "Gray…",
+                    x + 2. * (third + 6.),
+                    width - 2. * (third + 6.),
+                    "Save raw codes as an 8-bit gray PNG (for the Thorlabs software File Mode)",
+                ),
+            ]
+        } else {
+            vec![
+                (
+                    SaveKind::Csv,
+                    "Save CSV…",
+                    x,
+                    half,
+                    "Save the current Input Pattern",
+                ),
+                (
+                    SaveKind::Heatmap,
+                    "Save PNG…",
+                    x + half + 6.,
+                    width - half - 6.,
+                    "Save the current Input Pattern",
+                ),
+            ]
+        };
+        for (kind, label, px, bw, hint) in buttons {
             if f.button_with(
                 rect(px, save_y, bw, H),
                 label,
-                can_save && self.lease_block().is_none(),
+                can_save && self.export_job.is_none() && self.lease_block().is_none(),
                 Tone::Neutral,
-                Some("Save the current Input Pattern"),
+                Some(hint),
             ) {
-                self.save_preview(png);
+                self.save_preview(kind);
             }
         }
     }
 
-    pub(super) fn validation_line(&self, f: &mut Form, w: f32) {
+    pub(in crate::app) fn validation_line(&self, f: &mut Form, w: f32) {
         let profile = self.config.profile.generation;
         let text = self.unit_error.clone().map(|e| (e, AMBER)).or_else(|| {
             self.form_spec()

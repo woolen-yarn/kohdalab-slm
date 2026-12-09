@@ -58,15 +58,11 @@ const PEERS: usize = 4;
 const QUEUE: usize = 16;
 const TIMEOUT: Duration = Duration::from_secs(2);
 
-/// `~/.kohdalab/slm/run`. SLM is not in the shared crate's application list,
-/// so the app owns this path (same layout as the other suite apps).
+/// `~/.kohdalab/slm/run`, from the suite's shared path layout.
 pub fn default_run_dir() -> Option<PathBuf> {
-    Some(
-        slm_device::config::home_dir()?
-            .join(".kohdalab")
-            .join("slm")
-            .join("run"),
-    )
+    kohdalab_control_protocol::paths::AppPaths::for_app("slm")
+        .ok()
+        .map(|paths| paths.run_dir())
 }
 
 pub struct Request {
@@ -350,6 +346,10 @@ pub struct Snapshot {
     pub closing: bool,
     /// Why the last lease ended (`released`, `expired`, …).
     pub last_revocation: Option<&'static str>,
+    /// Last periodic check that the shown frame is still on the display.
+    pub last_output_check_ms: Option<u64>,
+    /// Device Settings shows unconfirmed edits (model, profile).
+    pub settings_pending: bool,
 }
 
 /// Free text (worker errors, labels) can name local files; never report the
@@ -388,6 +388,11 @@ pub fn describe() -> Value {
             "optical_state_verified": false,
             "display_selection": "gui_only",
             "input_mode_confirmation": "gui_only",
+            // Model, profile and every USB setting (Santec wavelength,
+            // Thorlabs EXULUS phase stroke/flip/test pattern) stay in the GUI.
+            "model_and_profile": "gui_only",
+            "usb_writes": false,
+            "output_check_seconds": slm_device::worker::OUTPUT_CHECK_INTERVAL.as_secs_f64(),
             "serial_operations": true,
             "takeover_blocked_while": ["lease_held", "operation_pending", "cleanup_pending", "output_unverified", "gui_busy"],
             "simulation_required_for_tests": true,
@@ -524,6 +529,11 @@ pub fn status(s: &Snapshot) -> Value {
             "operation": s.operation.as_ref().map(|(id, kind)| json!({"job_id": id, "kind": kind})),
             "reset_code": s.config.profile.reset_code,
             "reset_meaning": RESET_MEANING,
+            "model": s.config.profile.model,
+            "model_label": s.config.profile.display_label(),
+            "last_output_check_unix_ms": s.last_output_check_ms,
+            "exulus_usb": s.config.profile.exulus_usb,
+            "settings_pending": s.settings_pending,
         }),
     )
 }
@@ -539,7 +549,10 @@ pub fn config(s: &Snapshot) -> Value {
         "schema_version": c.schema_version,
         "profile": {
             "model": p.model,
-            "model_label": p.model.label(),
+            "model_label": p.display_label(),
+            "custom": p.custom,
+            "exulus_usb": p.exulus_usb,
+            "device_phase_raw": p.device_phase_raw,
             "generation": p.generation,
             "default_center_offset_px": p.default_center_offset_px,
             "reset_code": p.reset_code,
@@ -608,11 +621,13 @@ mod tests {
             width: 1920,
             height: 1200,
         });
-        config.output.confirmed_mode = Some(ModeConfirmation {
-            mode: InputMode::Hz60,
-            confirmed_unix_s: 7,
-            note: "token=hunter2 checked on bench".into(),
-        });
+        config.output.confirmed_mode = Some(ModeConfirmation::for_profile(
+            &config.profile,
+            InputMode::Hz60,
+            r"\\?\DISPLAY#SNT0001#serial-secret".into(),
+            "token=hunter2 checked on bench".into(),
+            7,
+        ));
         config.profile.calibration_note = "password: hunter2".into();
         Snapshot {
             demo: false,
@@ -628,6 +643,8 @@ mod tests {
             operation: None,
             closing: false,
             last_revocation: None,
+            last_output_check_ms: None,
+            settings_pending: false,
         }
     }
 

@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const APPLICATIONS: [&str; 5] = ["iv", "trkr", "camera", "shutter", "ple"];
+pub const APPLICATIONS: [&str; 6] = ["iv", "trkr", "camera", "shutter", "ple", "slm"];
 
 pub fn home_directory() -> Result<PathBuf, String> {
     home_from(

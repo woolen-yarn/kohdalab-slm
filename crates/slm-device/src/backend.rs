@@ -2,7 +2,7 @@
 //! identity checks and state live in the worker.
 
 use crate::display::DisplayInfo;
-use crate::encoding::InputMode;
+use crate::encoding::{InputMode, VideoModeSpec};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -35,6 +35,8 @@ impl BackendKind {
 pub struct OutputTarget {
     pub display: DisplayInfo,
     pub mode: InputMode,
+    /// The model's spec for `mode` (refresh rate, pixel packing).
+    pub video: VideoModeSpec,
 }
 
 /// How far a successful show was checked. None of these prove the optical
@@ -77,6 +79,10 @@ pub trait OutputBackend: Send {
     fn open(&mut self, target: &OutputTarget) -> Result<(), String>;
     /// Show an encoded top-down BGRX frame sized to the target.
     fn show(&mut self, bgrx: &[u8]) -> Result<Verification, String>;
+    /// Check, without drawing, that the display still shows the last frame
+    /// exactly (Windows: window geometry + desktop readback). Called
+    /// periodically while connected.
+    fn recheck(&mut self) -> Result<(), String>;
     /// Remove the output surface. The SLM then shows whatever Windows draws.
     fn close(&mut self) -> Result<(), String>;
     /// A display change or move detected since the last call; output has
